@@ -19,11 +19,16 @@
  *                 another origin (CDN or image server): host a one-line shim at that URL:
  *                   self.IIIF_WASM_BASE = 'https://cdn.example/iiif-wasm/';
  *                   importScripts(self.IIIF_WASM_BASE + 'sw.js');
- *   data-scope="/"          Service Worker scope (default "/")
+ *   data-scope="/"          Service Worker scope (default "/" for the bundled worker, retried as
+ *                 the worker's own directory if the server doesn't allow it; the shim's
+ *                 directory when data-sw is used, e.g. a GitHub Pages project path)
  *   data-max-pixels="40000000"
  *   data-no-discover        don't fetch info.json looking for seeAlso sources
  *   data-debug              verbose console logging in the worker
  *   data-badge              show a small live status panel (WASM / cache / server counts)
+ *   data-reload             on a visitor's first page view the worker isn't controlling the page
+ *                 yet, so viewers that start immediately (and can't wait for IIIFWasm.ready)
+ *                 only see what the server publishes. Reload once when the worker takes over.
  *
  * `IIIFWasm.ready` always resolves (never rejects): if Service Workers are
  * unavailable the page simply keeps using the server for every tile.
@@ -40,7 +45,11 @@
   if (ds.maxPixels) swUrl.searchParams.set('maxPixels', ds.maxPixels);
   if ('noDiscover' in ds) swUrl.searchParams.set('discover', '0');
   if ('debug' in ds) swUrl.searchParams.set('debug', '1');
-  const scope = ds.scope || '/';
+  // A worker may only control paths at or below its own directory unless the
+  // server sends `Service-Worker-Allowed` (rust-iiif does; GitHub Pages can't).
+  // Default: the whole origin for the bundled worker, the shim's directory for data-sw.
+  const dirScope = new URL('./', swUrl).pathname;
+  const scope = ds.scope || (ds.sw ? dirScope : '/');
 
   const pairs = (v) => (v || '').split(/\s+/).filter(Boolean).map((p) => p.split('|')).filter((p) => p.length === 2);
   const abs = (u) => new URL(u, location.href).href.replace('%7Bid%7D', '{id}');
@@ -66,6 +75,8 @@
     });
   }
 
+  const wasControlled = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+
   const ready = (async () => {
     if (!('serviceWorker' in navigator)) return { active: false, reason: 'Service Workers not supported' };
     if (!window.isSecureContext) return { active: false, reason: 'needs https:// or localhost' };
@@ -73,7 +84,14 @@
       return { active: false, reason: 'worker must be same-origin: host a shim and set data-sw (see register.js)' };
     }
     try {
-      const registration = await navigator.serviceWorker.register(swUrl.href, { scope });
+      let registration;
+      try {
+        registration = await navigator.serviceWorker.register(swUrl.href, { scope });
+      } catch (e) {
+        if (ds.scope || scope === dirScope) throw e;
+        // Scope not allowed by the server: fall back to the worker's directory.
+        registration = await navigator.serviceWorker.register(swUrl.href, { scope: dirScope });
+      }
       if (!navigator.serviceWorker.controller) {
         // First visit: wait for the worker to claim this page (or give up quietly).
         await new Promise((resolve) => {
@@ -83,6 +101,18 @@
       }
       const active = !!navigator.serviceWorker.controller;
       if (active && templates.length) await send({ type: 'configure', templates });
+      if (active && !wasControlled && 'reload' in ds) {
+        // Once per tab session, so a worker that never sticks can't cause a loop.
+        let reloaded = true;
+        try {
+          reloaded = sessionStorage.getItem('iiif-wasm-reloaded') === '1';
+          sessionStorage.setItem('iiif-wasm-reloaded', '1');
+        } catch (_) {}
+        if (!reloaded) {
+          location.reload();
+          return new Promise(() => {}); // the page is going away
+        }
+      }
       return {
         active,
         registration,

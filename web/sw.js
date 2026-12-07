@@ -32,6 +32,7 @@
  *     static=<prefix>|<source template with {id}>     (repeatable; no IIIF server behind prefix)
  *     service=<prefix>|<source prefix>                (legacy: same as template=<prefix>|<source prefix>{id})
  *     discover=0          disable seeAlso discovery
+ *     upgradeInfo=0       don't add tiles/level 2 features to level 0 info.json
  *     maxPixels=<n>       largest decode/output in pixels (default 40M)
  *     maxSourceMB=<n>     largest non-ranged source to download (default 200)
  *     tileCache=<n>       rendered tiles kept in the Cache API (default 3000)
@@ -65,6 +66,9 @@ const CONFIG = {
   maxSourceBytes: (num(params.get('maxSourceMB')) || OPTS.maxSourceMB || 200) * 1024 * 1024,
   tileCacheEntries: num(params.get('tileCache')) || OPTS.tileCache || 3000,
   maxOpenSources: 6,
+  // Rewrite a level 0 / untiled info.json that advertises a source so viewers
+  // deep-zoom through this worker (the published file stays as it is).
+  upgradeInfo: params.get('upgradeInfo') ? params.get('upgradeInfo') !== '0' : OPTS.upgradeInfo !== false,
   debug: params.get('debug') === '1' || !!OPTS.debug,
 };
 
@@ -125,7 +129,7 @@ const settingsReady = caches
   })
   .catch(() => {});
 
-const stats = { wasm: 0, cache: 0, server: 0, badRequest: 0, errors: 0, sourceBytes: 0, rangeRequests: 0, renderMs: 0 };
+const stats = { wasm: 0, cache: 0, server: 0, badRequest: 0, errors: 0, upgradedInfo: 0, sourceBytes: 0, rangeRequests: 0, renderMs: 0 };
 const channel = 'BroadcastChannel' in self ? new BroadcastChannel('iiif-wasm') : null;
 
 function report(kind, url, extra = {}) {
@@ -351,21 +355,28 @@ async function handleInfo(req, m) {
     const res = await fetch(req);
     if (res.ok && res.type !== 'opaque') {
       cache.put(req.url, res.clone()).catch(() => {});
+      const info = await res.clone().json().catch(() => null);
+      let source = svc.source;
       // A fresh info.json is authoritative for discovery: (re)prime the
       // resolution so tiles don't refetch it and stale verdicts are replaced.
       if (CONFIG.discover && !templateFor(m.base)) {
-        const info = await res.clone().json().catch(() => null);
-        const source = seeAlsoSource(info, req.url);
+        source = seeAlsoSource(info, req.url);
         const r = source ? { source, via: 'seeAlso' } : { source: null, reason: 'no seeAlso source in info.json' };
         serviceCache.set(m.base, Promise.resolve(r));
         if (source) noSource.delete(m.base);
         else noSource.add(m.base);
       }
+      const upgraded = info && source ? await upgradeInfo(info, source) : null;
+      if (upgraded) return upgraded;
     }
     return res;
   } catch (err) {
     const cached = await cache.match(req.url);
-    if (cached) return cached;
+    if (cached) {
+      const info = await cached.clone().json().catch(() => null);
+      const source = svc.source || seeAlsoSource(info, req.url);
+      return (info && source && (await upgradeInfo(info, source))) || cached;
+    }
     // Offline and never seen: synthesise from an already-open source.
     const entry = svc.source && sources.get(svc.source);
     const e = entry && (await entry.catch(() => null));
@@ -374,6 +385,53 @@ async function handleInfo(req, m) {
     }
     throw err;
   }
+}
+
+const LEVEL2_FEATURES = [
+  'regionByPct', 'regionByPx', 'regionSquare', 'sizeByW', 'sizeByH', 'sizeByPct', 'sizeByWh',
+  'sizeByConfinedWh', 'sizeUpscaling', 'rotationBy90s', 'rotationArbitrary', 'mirroring',
+];
+
+/**
+ * A static level 0 service (e.g. GitHub Pages) can publish just preview sizes
+ * plus a `seeAlso` source. For pages controlled by this worker we can do
+ * better: declare a tile grid and level 2 features, which the worker renders.
+ * Only done when the source actually opens, so a viewer is never promised
+ * tiles that would 404. Returns null to leave the response untouched.
+ */
+async function upgradeInfo(info, source) {
+  if (!CONFIG.upgradeInfo || !enabled) return null;
+  const tiled = Array.isArray(info.tiles) && info.tiles.length > 0;
+  const level0 = /level0/.test(String(info.profile || ''));
+  if (tiled && !level0) return null; // already a capable server
+  if (!info.width || !info.height) return null;
+  try {
+    await wasmReady;
+    if (wasmBroken || !wasm) return null;
+    const entry = await getSource(source);
+    if (entry.passthrough) return null;
+  } catch {
+    return null;
+  }
+  const tile = 512;
+  const scaleFactors = [1];
+  while (Math.ceil(info.width / scaleFactors.at(-1)) > tile || Math.ceil(info.height / scaleFactors.at(-1)) > tile) {
+    scaleFactors.push(scaleFactors.at(-1) * 2);
+  }
+  const v3 = !info['@id'];
+  const out = { ...info, tiles: [{ width: tile, height: tile, scaleFactors }] };
+  if (v3) {
+    out.profile = 'level2';
+    out.extraFeatures = [...new Set([...(info.extraFeatures || []), ...LEVEL2_FEATURES])];
+    out.extraQualities = [...new Set([...(info.extraQualities || []), 'color', 'gray', 'bitonal'])];
+    out.extraFormats = [...new Set([...(info.extraFormats || []), 'png', 'webp'])];
+  } else {
+    out.profile = ['http://iiif.io/api/image/2/level2.json'];
+  }
+  stats.upgradedInfo = (stats.upgradedInfo || 0) + 1;
+  return new Response(JSON.stringify(out), {
+    headers: { 'Content-Type': 'application/json', 'X-IIIF-Renderer': 'wasm-upgraded', ...CORS },
+  });
 }
 
 async function handleImage(req, url, m) {
@@ -390,13 +448,6 @@ async function handleImage(req, url, m) {
       : passthrough(req, cacheKey, reason);
 
   try {
-    const tiles = await caches.open(TILE_CACHE);
-    const hit = await tiles.match(cacheKey);
-    if (hit) {
-      report('cache', cacheKey);
-      return hit;
-    }
-
     svc = await resolveService(m.base);
     if (!svc.source) return passthrough(req, cacheKey, svc.reason);
 
@@ -405,6 +456,16 @@ async function handleImage(req, url, m) {
 
     const entry = await getSource(svc.source);
     if (entry.passthrough) return fallback(entry.reason);
+
+    // Rendered tiles are keyed by the source's validator, so republishing a
+    // changed master never serves tiles rendered from the old one.
+    const tiles = await caches.open(TILE_CACHE);
+    const tileKey = `${cacheKey}?v=${encodeURIComponent(entry.validator)}`;
+    const hit = await tiles.match(tileKey);
+    if (hit) {
+      report('cache', cacheKey);
+      return hit;
+    }
 
     const out = await renderWithData(entry, m.params);
     if (out.status === 'ok') {
@@ -418,7 +479,7 @@ async function handleImage(req, url, m) {
       };
       out.free();
       const res = new Response(body, { status: 200, headers });
-      tiles.put(cacheKey, res.clone()).then(trimTileCache).catch(() => {});
+      tiles.put(tileKey, res.clone()).then(trimTileCache).catch(() => {});
       const ms = performance.now() - t0;
       stats.renderMs += ms;
       report('wasm', cacheKey, { ms: Math.round(ms), source: entry.src.kind });
