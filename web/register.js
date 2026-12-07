@@ -1,0 +1,156 @@
+/*
+ * Drop-in registration for client-side IIIF rendering.
+ *
+ *   <script src="/iiif-wasm/register.js" data-badge></script>
+ *   <script>
+ *     IIIFWasm.ready.then(() => startMyViewer());
+ *   </script>
+ *
+ * Optional data attributes:
+ *   data-service="https://host/iiif/3/|https://host/source/"  image-service prefix | raw-source prefix
+ *                 (repeat by separating pairs with spaces; default: this origin's /iiif/3/ and /source/)
+ *   data-scope="/"          Service Worker scope (default "/")
+ *   data-max-pixels="40000000"
+ *   data-debug              verbose console logging in the worker
+ *   data-badge              show a small live status panel (WASM / cache / server counts)
+ *
+ * `IIIFWasm.ready` always resolves (never rejects): if Service Workers are
+ * unavailable the page simply keeps using the server for every tile.
+ */
+(function () {
+  'use strict';
+  const script = document.currentScript;
+  const ds = (script && script.dataset) || {};
+  const base = new URL('.', script ? script.src : location.href);
+
+  const swUrl = new URL('sw.js', base);
+  (ds.service || '').split(/\s+/).filter(Boolean).forEach((s) => swUrl.searchParams.append('service', s));
+  if (ds.maxPixels) swUrl.searchParams.set('maxPixels', ds.maxPixels);
+  if ('debug' in ds) swUrl.searchParams.set('debug', '1');
+  const scope = ds.scope || '/';
+
+  const listeners = new Set();
+  if ('BroadcastChannel' in window) {
+    new BroadcastChannel('iiif-wasm').onmessage = (e) => listeners.forEach((fn) => fn(e.data));
+  }
+
+  function send(msg) {
+    const ctrl = navigator.serviceWorker && navigator.serviceWorker.controller;
+    if (!ctrl) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = (e) => resolve(e.data);
+      ctrl.postMessage(msg, [ch.port2]);
+      setTimeout(() => resolve(null), 3000);
+    });
+  }
+
+  const ready = (async () => {
+    if (!('serviceWorker' in navigator)) return { active: false, reason: 'Service Workers not supported' };
+    if (!window.isSecureContext) return { active: false, reason: 'needs https:// or localhost' };
+    try {
+      const registration = await navigator.serviceWorker.register(swUrl.href, { scope });
+      if (!navigator.serviceWorker.controller) {
+        // First visit: wait for the worker to claim this page (or give up quietly).
+        await new Promise((resolve) => {
+          navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
+          setTimeout(resolve, 5000);
+        });
+      }
+      const active = !!navigator.serviceWorker.controller;
+      return {
+        active,
+        registration,
+        reason: active ? '' : 'page not controlled (hard reload bypasses Service Workers - reload normally)',
+      };
+    } catch (e) {
+      console.warn('[iiif-wasm] registration failed', e);
+      return { active: false, reason: String(e) };
+    }
+  })();
+
+  const api = {
+    ready,
+    /** { enabled, stats, config, wasm, sources } from the worker. */
+    stats: () => send({ type: 'stats' }),
+    /** Turn client-side rendering on/off (persists across reloads). */
+    setEnabled: (value) => send({ type: 'set-enabled', value }),
+    /** Drop all cached tiles and source bytes. */
+    clearCache: () => send({ type: 'clear' }),
+    /** Subscribe to per-tile events: { kind: 'wasm'|'cache'|'server'|'badRequest', url, ms, stats }. */
+    onTile: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
+    /** URL that always goes to the server (bypasses the worker). */
+    serverUrl: (url) => {
+      const u = new URL(url, location.href);
+      u.searchParams.set('iiif-wasm', 'off');
+      return u.href;
+    },
+  };
+  window.IIIFWasm = api;
+
+  if ('badge' in ds) {
+    const mount = () => mountBadge(api);
+    if (document.body) mount();
+    else document.addEventListener('DOMContentLoaded', mount);
+  }
+
+  function mountBadge(api) {
+    const el = document.createElement('div');
+    el.setAttribute('role', 'status');
+    el.style.cssText = [
+      'position:fixed', 'right:12px', 'bottom:12px', 'z-index:2147483647',
+      'font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace', 'color:#e8eaed',
+      'background:rgba(20,22,26,.92)', 'border:1px solid rgba(255,255,255,.15)', 'border-radius:8px',
+      'padding:8px 10px', 'box-shadow:0 4px 16px rgba(0,0,0,.3)', 'min-width:210px', 'max-width:calc(100vw - 24px)',
+    ].join(';');
+    el.innerHTML =
+      '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
+      '<strong>IIIF WASM</strong><span data-k="state">starting…</span></div>' +
+      '<div data-k="counts" style="margin-top:4px">wasm 0 · cache 0 · server 0</div>' +
+      '<div data-k="last" style="opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>' +
+      '<div style="display:flex;gap:6px;margin-top:6px">' +
+      '<button data-k="toggle" type="button">Disable</button><button data-k="clear" type="button">Clear cache</button></div>';
+    for (const b of el.querySelectorAll('button')) {
+      b.style.cssText = 'font:inherit;color:inherit;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);border-radius:4px;padding:2px 8px;cursor:pointer';
+    }
+    document.body.appendChild(el);
+    const $ = (k) => el.querySelector(`[data-k="${k}"]`);
+    let enabled = true;
+    const paint = (s) => {
+      if (!s) return;
+      $('counts').textContent = `wasm ${s.wasm || 0} · cache ${s.cache || 0} · server ${s.server || 0}`;
+    };
+    api.ready.then(async (r) => {
+      if (!r.active) {
+        $('state').textContent = 'inactive';
+        $('last').textContent = r.reason;
+        $('state').style.color = '#fbbc04';
+        return;
+      }
+      const info = await api.stats();
+      enabled = !info || info.enabled;
+      $('state').textContent = enabled ? 'active' : 'disabled';
+      $('state').style.color = enabled ? '#81c995' : '#fbbc04';
+      $('toggle').textContent = enabled ? 'Disable' : 'Enable';
+      if (info) paint(info.stats);
+    });
+    api.onTile((e) => {
+      paint(e.stats);
+      const name = decodeURIComponent(e.url.split('/iiif/3/').pop() || e.url);
+      $('last').textContent = `${e.kind}${e.ms != null ? ` ${e.ms}ms` : ''} ${name}`;
+      $('last').title = e.reason || '';
+    });
+    $('toggle').onclick = async () => {
+      enabled = !enabled;
+      await api.setEnabled(enabled);
+      $('state').textContent = enabled ? 'active' : 'disabled';
+      $('state').style.color = enabled ? '#81c995' : '#fbbc04';
+      $('toggle').textContent = enabled ? 'Disable' : 'Enable';
+    };
+    $('clear').onclick = async () => {
+      await api.clearCache();
+      paint({});
+      $('last').textContent = 'cache cleared';
+    };
+  }
+})();
