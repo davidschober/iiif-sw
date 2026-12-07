@@ -19,7 +19,9 @@
  *                 another origin (CDN or image server): host a one-line shim at that URL:
  *                   self.IIIF_WASM_BASE = 'https://cdn.example/iiif-wasm/';
  *                   importScripts(self.IIIF_WASM_BASE + 'sw.js');
- *   data-scope="/"          Service Worker scope (default "/")
+ *   data-scope="/"          Service Worker scope (default "/" for the bundled worker, retried as
+ *                 the worker's own directory if the server doesn't allow it; the shim's
+ *                 directory when data-sw is used, e.g. a GitHub Pages project path)
  *   data-max-pixels="40000000"
  *   data-no-discover        don't fetch info.json looking for seeAlso sources
  *   data-debug              verbose console logging in the worker
@@ -40,7 +42,11 @@
   if (ds.maxPixels) swUrl.searchParams.set('maxPixels', ds.maxPixels);
   if ('noDiscover' in ds) swUrl.searchParams.set('discover', '0');
   if ('debug' in ds) swUrl.searchParams.set('debug', '1');
-  const scope = ds.scope || '/';
+  // A worker may only control paths at or below its own directory unless the
+  // server sends `Service-Worker-Allowed` (rust-iiif does; GitHub Pages can't).
+  // Default: the whole origin for the bundled worker, the shim's directory for data-sw.
+  const dirScope = new URL('./', swUrl).pathname;
+  const scope = ds.scope || (ds.sw ? dirScope : '/');
 
   const pairs = (v) => (v || '').split(/\s+/).filter(Boolean).map((p) => p.split('|')).filter((p) => p.length === 2);
   const abs = (u) => new URL(u, location.href).href.replace('%7Bid%7D', '{id}');
@@ -73,7 +79,14 @@
       return { active: false, reason: 'worker must be same-origin: host a shim and set data-sw (see register.js)' };
     }
     try {
-      const registration = await navigator.serviceWorker.register(swUrl.href, { scope });
+      let registration;
+      try {
+        registration = await navigator.serviceWorker.register(swUrl.href, { scope });
+      } catch (e) {
+        if (ds.scope || scope === dirScope) throw e;
+        // Scope not allowed by the server: fall back to the worker's directory.
+        registration = await navigator.serviceWorker.register(swUrl.href, { scope: dirScope });
+      }
       if (!navigator.serviceWorker.controller) {
         // First visit: wait for the worker to claim this page (or give up quietly).
         await new Promise((resolve) => {

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Package the browser client (Service Worker + register.js + WASM bundle) as a
+# versioned tarball for sites that embed it, e.g. absolutezero (IIIF Pages).
+#
+#   scripts/package-client.sh 0.1.0          # builds web/pkg first
+#   SKIP_BUILD=1 scripts/package-client.sh 0.1.0
+#
+# Output: dist/iiif-wasm-client-<version>.tar.gz and a matching .sha256.
+# The tarball contains a single top-level directory, iiif-wasm/:
+#   sw.js  register.js  pkg/iiif_wasm.js  pkg/iiif_wasm_bg.wasm  VERSION
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+VERSION=${1:?usage: package-client.sh <version>}
+VERSION=${VERSION#client-v}
+
+[ -n "${SKIP_BUILD:-}" ] || ./scripts/build-wasm.sh
+
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/iiif-wasm/pkg" dist
+cp web/sw.js web/register.js "$STAGE/iiif-wasm/"
+cp web/pkg/iiif_wasm.js web/pkg/iiif_wasm_bg.wasm "$STAGE/iiif-wasm/pkg/"
+echo "$VERSION" > "$STAGE/iiif-wasm/VERSION"
+
+OUT="dist/iiif-wasm-client-$VERSION.tar.gz"
+# Deterministic archive metadata (order, owner, mtime) so identical inputs give identical tarballs.
+if tar --version 2>/dev/null | grep -q GNU; then
+  TAR_FLAGS=(--format=ustar --owner=0 --group=0 --numeric-owner --sort=name)
+else
+  TAR_FLAGS=(--format=ustar --uid 0 --gid 0 --uname root --gname root)
+fi
+tar -C "$STAGE" "${TAR_FLAGS[@]}" ${TAR_MTIME_FLAG:-} -cf - iiif-wasm | gzip -n -9 > "$OUT"
+if command -v sha256sum >/dev/null; then
+  (cd dist && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+else
+  (cd dist && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+fi
+cat "$OUT.sha256"
