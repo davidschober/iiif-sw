@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>No IIIF server · client-side IIIF</title>
+  <link rel="stylesheet" href="common.css">
+  <script src="../register.js" data-badge></script>
+  <script src="common.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/openseadragon@6.1.1/build/openseadragon/openseadragon.min.js"></script>
+  <style>
+    #osd { height: 62vh; min-height: 360px; background: #111; border-radius: 10px; }
+    .thumbs { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+    .thumbs figure { margin: 0; font-size: 0.8em; color: var(--muted); }
+    .thumbs img { display: block; height: 140px; border-radius: 6px; background: var(--card); }
+    #source { width: min(520px, 100%); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>IIIF without a IIIF server</h1>
+    <p>
+      The image service on this page, <code id="prefix"></code>, doesn't exist on any server
+      (request it with the worker off and you get a 404). The Service Worker answers both
+      <code>info.json</code> and every tile itself, reading byte ranges straight from a plain static
+      file host. That host only needs HTTP <code>Range</code> support and CORS, as an S3 or GCS bucket,
+      a CDN, or nginx would provide.
+    </p>
+    <div class="toolbar" style="padding-left:0;border:0">
+      <label for="source">Static source base</label>
+      <input id="source" type="text">
+      <button type="button" id="apply">Use</button>
+      <span class="muted" id="status"></span>
+    </div>
+    <p class="muted">
+      Source URL = base + identifier. The default uses this server's <code>/source/</code> route only
+      as a dumb file host. Point it at any CORS-enabled bucket of pyramidal TIFFs, e.g.
+      <code>https://my-bucket.s3.amazonaws.com/tiffs/</code>.
+    </p>
+
+    <div id="osd"></div>
+    <div class="thumbs" id="thumbs"></div>
+
+    <h2>The whole integration</h2>
+<pre id="snippet"></pre>
+  </main>
+  <script>
+    Examples.header();
+    const qs = new URLSearchParams(location.search);
+    const prefix = `${location.origin}/static-iiif/`;
+    const sourceBase = qs.get('source') || `${location.origin}/source/`;
+    const ids = Examples.ids.filter((id) => !/\.pdf/i.test(id));
+    document.getElementById('prefix').textContent = prefix;
+    document.getElementById('source').value = sourceBase;
+    document.getElementById('apply').onclick = () => {
+      qs.set('source', document.getElementById('source').value.trim());
+      location.search = qs.toString();
+    };
+    document.getElementById('snippet').textContent =
+`<script src="/iiif-wasm/register.js"
+        data-static="${prefix}|${sourceBase}{id}"><\/script>
+<script>
+  IIIFWasm.ready.then(() => OpenSeadragon({
+    id: 'osd',
+    tileSources: '${prefix}${ids[0]}/info.json',
+  }));
+<\/script>`;
+
+    (async () => {
+      const status = document.getElementById('status');
+      const r = await IIIFWasm.ready;
+      if (!r.active) {
+        status.textContent = `Service Worker inactive (${r.reason}): this page cannot work without it.`;
+        return;
+      }
+      await IIIFWasm.configure([{ prefix, source: `${sourceBase}{id}`, static: true }]);
+      status.textContent = 'rendering entirely in the browser';
+
+      OpenSeadragon({
+        id: 'osd',
+        prefixUrl: 'https://cdn.jsdelivr.net/npm/openseadragon@6.1.1/build/openseadragon/images/',
+        tileSources: ids.map((id) => `${prefix}${id}/info.json`),
+        sequenceMode: true,
+        showReferenceStrip: ids.length > 1,
+      });
+
+      const thumbs = document.getElementById('thumbs');
+      for (const id of ids) {
+        const fig = document.createElement('figure');
+        fig.innerHTML = `<img alt="${id}" src="${prefix}${id}/full/,140/0/default.jpg"><figcaption>${id}</figcaption>`;
+        thumbs.append(fig);
+      }
+    })();
+  </script>
+</body>
+</html>

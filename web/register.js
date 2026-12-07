@@ -7,10 +7,21 @@
  *   </script>
  *
  * Optional data attributes:
- *   data-service="https://host/iiif/3/|https://host/source/"  image-service prefix | raw-source prefix
- *                 (repeat by separating pairs with spaces; default: this origin's /iiif/3/ and /source/)
+ *   data-template="<image-service prefix>|<source URL template with {id}>"
+ *                 Map image services to raw source files, e.g.
+ *                 "https://iiif.x.org/iiif/3/|https://bucket.s3.amazonaws.com/{id}".
+ *                 Separate several pairs with spaces. Without a template the worker
+ *                 looks for a `seeAlso` image link in each service's info.json.
+ *   data-static="<prefix>|<source template>"   like data-template, but there is no IIIF
+ *                 server behind the prefix: the worker also answers info.json.
+ *   data-service="<prefix>|<source prefix>"    shorthand for data-template="<prefix>|<source prefix>{id}"
+ *   data-sw="/iiif-sw.js"   same-origin worker URL. Needed when this script is loaded from
+ *                 another origin (CDN or image server): host a one-line shim at that URL:
+ *                   self.IIIF_WASM_BASE = 'https://cdn.example/iiif-wasm/';
+ *                   importScripts(self.IIIF_WASM_BASE + 'sw.js');
  *   data-scope="/"          Service Worker scope (default "/")
  *   data-max-pixels="40000000"
+ *   data-no-discover        don't fetch info.json looking for seeAlso sources
  *   data-debug              verbose console logging in the worker
  *   data-badge              show a small live status panel (WASM / cache / server counts)
  *
@@ -23,11 +34,21 @@
   const ds = (script && script.dataset) || {};
   const base = new URL('.', script ? script.src : location.href);
 
-  const swUrl = new URL('sw.js', base);
-  (ds.service || '').split(/\s+/).filter(Boolean).forEach((s) => swUrl.searchParams.append('service', s));
+  // Only process-wide options go in the worker URL (changing it re-installs the
+  // worker); per-page source templates are sent at runtime with 'configure'.
+  const swUrl = new URL(ds.sw || 'sw.js', ds.sw ? location.href : base);
   if (ds.maxPixels) swUrl.searchParams.set('maxPixels', ds.maxPixels);
+  if ('noDiscover' in ds) swUrl.searchParams.set('discover', '0');
   if ('debug' in ds) swUrl.searchParams.set('debug', '1');
   const scope = ds.scope || '/';
+
+  const pairs = (v) => (v || '').split(/\s+/).filter(Boolean).map((p) => p.split('|')).filter((p) => p.length === 2);
+  const abs = (u) => new URL(u, location.href).href.replace('%7Bid%7D', '{id}');
+  const templates = [
+    ...pairs(ds.template).map(([prefix, source]) => ({ prefix: abs(prefix), source: abs(source) })),
+    ...pairs(ds.service).map(([prefix, source]) => ({ prefix: abs(prefix), source: abs(source) + '{id}' })),
+    ...pairs(ds.static).map(([prefix, source]) => ({ prefix: abs(prefix), source: abs(source), static: true })),
+  ];
 
   const listeners = new Set();
   if ('BroadcastChannel' in window) {
@@ -48,6 +69,9 @@
   const ready = (async () => {
     if (!('serviceWorker' in navigator)) return { active: false, reason: 'Service Workers not supported' };
     if (!window.isSecureContext) return { active: false, reason: 'needs https:// or localhost' };
+    if (new URL(swUrl).origin !== location.origin) {
+      return { active: false, reason: 'worker must be same-origin: host a shim and set data-sw (see register.js)' };
+    }
     try {
       const registration = await navigator.serviceWorker.register(swUrl.href, { scope });
       if (!navigator.serviceWorker.controller) {
@@ -58,6 +82,7 @@
         });
       }
       const active = !!navigator.serviceWorker.controller;
+      if (active && templates.length) await send({ type: 'configure', templates });
       return {
         active,
         registration,
@@ -79,6 +104,8 @@
     clearCache: () => send({ type: 'clear' }),
     /** Subscribe to per-tile events: { kind: 'wasm'|'cache'|'server'|'badRequest', url, ms, stats }. */
     onTile: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
+    /** Add source templates at runtime: [{ prefix, source, static }]. */
+    configure: (templates) => send({ type: 'configure', templates }),
     /** URL that always goes to the server (bypasses the worker). */
     serverUrl: (url) => {
       const u = new URL(url, location.href);

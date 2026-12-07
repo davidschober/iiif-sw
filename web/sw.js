@@ -2,31 +2,52 @@
  * IIIF client-side rendering Service Worker.
  *
  *   [ <img> / OpenSeadragon / Mirador / Clover / UV ]
- *        │ GET /iiif/3/{id}/{region}/{size}/{rotation}/{quality}.{format}
+ *        │ GET {image-service}/{region}/{size}/{rotation}/{quality}.{format}
  *        ▼
  *   [ this Service Worker ] ── Cache API: rendered tiles + source blocks
- *        │ GET /source/{id}   (HTTP Range for TIFF, whole file otherwise)
+ *        │ GET {source URL}  (HTTP Range for TIFF, whole file otherwise)
  *        ▼
  *   [ iiif_wasm (Rust → WebAssembly) ] decode → region → size → rotate → quality → encode
  *        │
  *        ▼ synthesized 200 response (CORS enabled)
  *
- * Anything the WASM module can't handle (PDF pages, unsupported formats,
- * images over the pixel budget, `?iiif-wasm=off`) goes to the server untouched,
- * so registering this worker can never make a page worse.
+ * Works in front of ANY IIIF Image API server. For each image service the
+ * worker needs the URL of the raw source file, found (in order) from:
+ *   1. a template:  prefix "https://iiif.x.org/iiif/3/" -> "https://bucket.s3.amazonaws.com/{id}"
+ *   2. discovery:   `seeAlso` in the service's info.json pointing at an image file
+ *                   (e.g. { "id": ".../master.tif", "type": "Dataset", "format": "image/tiff" })
+ *   3. nothing found: the request goes to the IIIF server untouched.
+ * A template marked `static` needs no IIIF server at all: the worker also
+ * answers info.json itself, and there is no server to fall back to.
  *
- * Configuration comes from the worker URL's query string (set by register.js):
- *   service=<image-service-prefix>|<source-prefix>   (repeatable)
- *   maxPixels=<n>       largest decode/output in pixels (default 40M)
- *   maxSourceMB=<n>     largest non-ranged source to download (default 200)
- *   tileCache=<n>       rendered tiles kept in the Cache API (default 3000)
- *   debug=1
+ * Anything the WASM module can't handle (PDF, unsupported formats, images over
+ * the pixel budget, `?iiif-wasm=off`) goes to the server, so registering this
+ * worker never makes a page worse.
+ *
+ * Configuration (all optional), merged in this order:
+ *   self.IIIF_WASM_CONFIG = { templates: [{ prefix, source, static }], discover, maxPixels, ... }
+ *                           (set by a one-line shim before importScripts, see README)
+ *   query string of the worker URL:
+ *     template=<prefix>|<source template with {id}>   (repeatable)
+ *     static=<prefix>|<source template with {id}>     (repeatable; no IIIF server behind prefix)
+ *     service=<prefix>|<source prefix>                (legacy: same as template=<prefix>|<source prefix>{id})
+ *     discover=0          disable seeAlso discovery
+ *     maxPixels=<n>       largest decode/output in pixels (default 40M)
+ *     maxSourceMB=<n>     largest non-ranged source to download (default 200)
+ *     tileCache=<n>       rendered tiles kept in the Cache API (default 3000)
+ *     debug=1
+ *   runtime: postMessage({ type: 'configure', templates: [...] }) from register.js
+ *            (persisted, so it survives worker restarts)
+ *
+ * When loaded through a shim on another origin, set `self.IIIF_WASM_BASE` to the
+ * directory containing this file so the WASM bundle can be found.
  */
 
 /* global wasm_bindgen */
 'use strict';
 
-importScripts('pkg/iiif_wasm.js');
+const BASE = self.IIIF_WASM_BASE || new URL('.', self.location.href).href;
+importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
 
 const VERSION = 'v1';
 const TILE_CACHE = `iiif-wasm-tiles-${VERSION}`;
@@ -35,24 +56,35 @@ const META_CACHE = `iiif-wasm-meta-${VERSION}`;
 const SETTINGS_KEY = new URL('__iiif-wasm/settings', self.registration.scope).href;
 
 const params = new URL(self.location.href).searchParams;
+const OPTS = self.IIIF_WASM_CONFIG || {};
+const num = (v) => (v == null || v === '' ? undefined : Number(v));
 const CONFIG = {
-  services: parseServices(params.getAll('service')),
-  maxPixels: Number(params.get('maxPixels')) || 40_000_000,
-  maxSourceBytes: (Number(params.get('maxSourceMB')) || 200) * 1024 * 1024,
-  tileCacheEntries: Number(params.get('tileCache')) || 3000,
+  templates: [],
+  discover: params.get('discover') ? params.get('discover') !== '0' : OPTS.discover !== false,
+  maxPixels: num(params.get('maxPixels')) || OPTS.maxPixels || 40_000_000,
+  maxSourceBytes: (num(params.get('maxSourceMB')) || OPTS.maxSourceMB || 200) * 1024 * 1024,
+  tileCacheEntries: num(params.get('tileCache')) || OPTS.tileCache || 3000,
   maxOpenSources: 6,
-  debug: params.get('debug') === '1',
+  debug: params.get('debug') === '1' || !!OPTS.debug,
 };
 
-function parseServices(list) {
-  const origin = self.location.origin;
-  const services = list
-    .map((s) => s.split('|'))
-    .filter((p) => p.length === 2)
-    .map(([image, source]) => ({ image: new URL(image, origin).href, source: new URL(source, origin).href }));
-  if (!services.length) services.push({ image: `${origin}/iiif/3/`, source: `${origin}/source/` });
-  return services;
+function addTemplate(t) {
+  if (!t || !t.prefix || !t.source) return;
+  const tpl = {
+    prefix: new URL(t.prefix, self.location.origin).href,
+    source: t.source.includes('{id}') ? t.source : `${t.source}{id}`,
+    static: !!t.static,
+  };
+  tpl.source = tpl.source.startsWith('http') ? tpl.source : new URL(tpl.source, self.location.origin).href.replace('%7Bid%7D', '{id}');
+  CONFIG.templates = CONFIG.templates.filter((x) => x.prefix !== tpl.prefix);
+  CONFIG.templates.push(tpl);
+  CONFIG.templates.sort((a, b) => b.prefix.length - a.prefix.length); // most specific first
 }
+const pair = (s) => s.split('|');
+(OPTS.templates || []).forEach(addTemplate);
+params.getAll('template').map(pair).forEach(([prefix, source]) => addTemplate({ prefix, source }));
+params.getAll('static').map(pair).forEach(([prefix, source]) => addTemplate({ prefix, source, static: true }));
+params.getAll('service').map(pair).forEach(([prefix, source]) => addTemplate({ prefix, source: `${source}{id}` }));
 
 const log = (...a) => CONFIG.debug && console.log('[iiif-wasm]', ...a);
 
@@ -62,7 +94,7 @@ const log = (...a) => CONFIG.debug && console.log('[iiif-wasm]', ...a);
 
 let wasm = null; // the wasm_bindgen namespace once initialised
 let wasmBroken = false;
-const wasmReady = wasm_bindgen({ module_or_path: 'pkg/iiif_wasm_bg.wasm' })
+const wasmReady = wasm_bindgen({ module_or_path: new URL('pkg/iiif_wasm_bg.wasm', BASE).href })
   .then(() => {
     wasm = wasm_bindgen;
     log('wasm ready, block size', wasm.blockSize());
@@ -77,12 +109,19 @@ const wasmReady = wasm_bindgen({ module_or_path: 'pkg/iiif_wasm_bg.wasm' })
 // ---------------------------------------------------------------------------
 
 let enabled = true;
+let runtimeTemplates = [];
+const saveSettings = async () =>
+  (await caches.open(META_CACHE)).put(SETTINGS_KEY, new Response(JSON.stringify({ enabled, templates: runtimeTemplates })));
 const settingsReady = caches
   .open(META_CACHE)
   .then((c) => c.match(SETTINGS_KEY))
   .then((r) => (r ? r.json() : null))
   .then((s) => {
     if (s && typeof s.enabled === 'boolean') enabled = s.enabled;
+    if (s && Array.isArray(s.templates)) {
+      runtimeTemplates = s.templates;
+      s.templates.forEach(addTemplate);
+    }
   })
   .catch(() => {});
 
@@ -119,18 +158,43 @@ self.addEventListener('message', (event) => {
   const reply = (data) => (event.ports && event.ports[0] ? event.ports[0].postMessage(data) : null);
   (async () => {
     switch (msg.type) {
-      case 'stats':
-        reply({ enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], recentFallbacks });
+      case 'stats': {
+        const services = {};
+        for (const [base, p] of serviceCache) {
+          const r = await p.catch((e) => ({ source: null, reason: String(e) }));
+          services[base] = r.source ? `${r.via}: ${r.source}` : `server (${r.reason})`;
+        }
+        reply({ enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], services, recentFallbacks });
         break;
+      }
       case 'set-enabled':
+        await settingsReady;
         enabled = !!msg.value;
-        await (await caches.open(META_CACHE)).put(SETTINGS_KEY, new Response(JSON.stringify({ enabled })));
+        await saveSettings();
         reply({ enabled });
         break;
+      case 'configure': {
+        await settingsReady;
+        const incoming = (msg.templates || []).filter((t) => t && t.prefix && t.source);
+        for (const t of incoming) {
+          runtimeTemplates = runtimeTemplates.filter((x) => x.prefix !== t.prefix).concat([t]);
+          addTemplate(t);
+        }
+        if (incoming.length) {
+          serviceCache.clear();
+          noSource.clear();
+          await saveSettings();
+        }
+        reply({ templates: CONFIG.templates });
+        break;
+      }
       case 'clear':
         for (const entry of sources.values()) entry.then((e) => e.src && e.src.free()).catch(() => {});
         sources.clear();
-        await Promise.all([caches.delete(TILE_CACHE), caches.delete(SOURCE_CACHE)]);
+        serviceCache.clear();
+        noSource.clear();
+        await Promise.all([caches.delete(TILE_CACHE), caches.delete(SOURCE_CACHE), caches.delete(META_CACHE)]);
+        await saveSettings(); // META_CACHE also held settings
         for (const k of Object.keys(stats)) stats[k] = 0;
         reply({ cleared: true });
         break;
@@ -144,34 +208,56 @@ self.addEventListener('message', (event) => {
 // Request routing
 // ---------------------------------------------------------------------------
 
-/** Split a URL into { service, identifier, params | info }. */
-function matchIiif(url) {
-  const service = CONFIG.services.find((s) => url.href.startsWith(s.image));
-  if (!service) return null;
-  const rest = url.href.slice(service.image.length).split(/[?#]/)[0];
-  const segs = rest.split('/');
-  if (segs.length >= 2 && segs[segs.length - 1] === 'info.json') {
-    return { service, identifier: segs.slice(0, -1).join('/'), info: true };
+const QUALITY_FORMAT = /^(default|color|gray|bitonal)\.(jpg|jpeg|png|webp|gif|tif|tiff|jp2|pdf)$/;
+const ROTATION = /^!?\d+(\.\d+)?$/;
+
+/**
+ * Recognise IIIF Image API URLs on any host:
+ *   {base}/info.json                                   -> { base, info: true }
+ *   {base}/{region}/{size}/{rotation}/{quality}.{fmt}  -> { base, params }
+ */
+function parseIiifUrl(url) {
+  const path = url.origin + url.pathname;
+  if (path.endsWith('/info.json')) {
+    const base = path.slice(0, -'/info.json'.length);
+    return base.length > url.origin.length + 1 ? { base, info: true } : null;
   }
-  if (segs.length >= 5 && /^[a-z]+\.[a-z0-9]+$/.test(segs[segs.length - 1])) {
-    let decoded;
-    try {
-      decoded = segs.slice(-4).map(decodeURIComponent).join('/');
-    } catch {
-      return null;
-    }
-    return { service, identifier: segs.slice(0, -4).join('/'), params: decoded };
+  const segs = path.split('/');
+  if (segs.length < 8) return null; // "https:", "", host, id, + 4 params
+  const tail = segs.slice(-4);
+  if (!QUALITY_FORMAT.test(tail[3]) || !ROTATION.test(decodeURIComponentSafe(tail[2]))) return null;
+  let decoded;
+  try {
+    decoded = tail.map(decodeURIComponent).join('/');
+  } catch {
+    return null;
   }
-  return null;
+  return { base: segs.slice(0, -4).join('/'), params: decoded };
 }
+
+function decodeURIComponentSafe(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function templateFor(base) {
+  return CONFIG.templates.find((t) => (base + '/').startsWith(t.prefix));
+}
+
+// Image services already known to have no usable source: skip them synchronously.
+const noSource = new Set();
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.searchParams.get('iiif-wasm') === 'off') return; // explicit bypass
-  const m = matchIiif(url);
-  if (!m) return;
+  const m = parseIiifUrl(url);
+  if (!m || noSource.has(m.base)) return;
+  if (!templateFor(m.base) && !CONFIG.discover) return;
   if (m.info) {
     event.respondWith(handleInfo(req, m));
   } else {
@@ -181,22 +267,110 @@ self.addEventListener('fetch', (event) => {
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-IIIF-Renderer' };
 
-async function handleInfo(req, m) {
-  // Network first: the server's info.json is authoritative (ids, tiles...).
+// ---------------------------------------------------------------------------
+// Source resolution: template -> seeAlso discovery -> none
+// ---------------------------------------------------------------------------
+
+const serviceCache = new Map(); // image service base -> Promise<{ source, via, static, reason }>
+
+function resolveService(base) {
+  let p = serviceCache.get(base);
+  if (!p) {
+    p = resolveServiceUncached(base).catch((e) => ({ source: null, reason: String(e) }));
+    serviceCache.set(base, p);
+    p.then((r) => {
+      if (!r.source) noSource.add(base);
+    });
+    if (serviceCache.size > 500) serviceCache.delete(serviceCache.keys().next().value);
+  }
+  return p;
+}
+
+async function resolveServiceUncached(base) {
+  await settingsReady;
+  const t = templateFor(base);
+  if (t) {
+    const id = (base + '/').slice(t.prefix.length).replace(/\/$/, '');
+    return { source: t.source.replace('{id}', id), via: 'template', static: t.static };
+  }
+  if (!CONFIG.discover) return { source: null, reason: 'no template' };
+  const info = await fetchInfoJson(`${base}/info.json`);
+  const source = seeAlsoSource(info, `${base}/info.json`);
+  return source ? { source, via: 'seeAlso' } : { source: null, reason: 'no seeAlso source in info.json' };
+}
+
+/** Pick an image file advertised in info.json `seeAlso` (Image API 3) or `seeAlso`/`rendering` (v2). */
+function seeAlsoSource(info, infoUrl) {
+  if (!info || typeof info !== 'object') return null;
+  const links = [].concat(info.seeAlso || [], info.rendering || []);
+  const isImage = (l) => /^image\//.test(l.format || '') && !/svg/.test(l.format || '');
+  const rank = (l) => (/(tiff|jp2|jpx)/.test(l.format) ? 0 : 1); // prefer masters over derivatives
+  const candidates = links.filter((l) => l && (l.id || l['@id']) && isImage(l)).sort((a, b) => rank(a) - rank(b));
+  const c = candidates[0];
+  return c ? new URL(c.id || c['@id'], infoUrl).href : null;
+}
+
+/** info.json for discovery: network first (it may have gained a seeAlso), cache when offline. */
+async function fetchInfoJson(url) {
   const cache = await caches.open(META_CACHE);
+  let res;
+  try {
+    res = await fetch(url, { mode: 'cors', credentials: 'omit' });
+    if (!res.ok) throw new Error(`info.json ${res.status}`);
+    cache.put(url, res.clone()).catch(() => {});
+  } catch (e) {
+    res = await cache.match(url);
+    if (!res) throw e;
+  }
+  return res.json();
+}
+
+async function handleInfo(req, m) {
+  // Only templates matter here; discovery happens from the response below.
+  const svc = templateFor(m.base)
+    ? await resolveService(m.base)
+    : (await (serviceCache.get(m.base) || Promise.resolve(null))) || { source: null, static: false };
+  const cache = await caches.open(META_CACHE);
+
+  if (svc.static) {
+    // No IIIF server behind this prefix: describe the source ourselves.
+    try {
+      await wasmReady;
+      const entry = await getSource(svc.source);
+      if (entry.passthrough) throw new Error(entry.reason);
+      return new Response(entry.src.infoJson(m.base), {
+        headers: { 'Content-Type': 'application/json', 'X-IIIF-Renderer': 'wasm', ...CORS },
+      });
+    } catch (e) {
+      return new Response(`Cannot open source for ${m.base}: ${e.message || e}`, { status: 502, headers: CORS });
+    }
+  }
+
+  // Network first: the server's info.json is authoritative (ids, tiles...).
   try {
     const res = await fetch(req);
-    if (res.ok) cache.put(req.url, res.clone());
+    if (res.ok && res.type !== 'opaque') {
+      cache.put(req.url, res.clone()).catch(() => {});
+      // A fresh info.json is authoritative for discovery: (re)prime the
+      // resolution so tiles don't refetch it and stale verdicts are replaced.
+      if (CONFIG.discover && !templateFor(m.base)) {
+        const info = await res.clone().json().catch(() => null);
+        const source = seeAlsoSource(info, req.url);
+        const r = source ? { source, via: 'seeAlso' } : { source: null, reason: 'no seeAlso source in info.json' };
+        serviceCache.set(m.base, Promise.resolve(r));
+        if (source) noSource.delete(m.base);
+        else noSource.add(m.base);
+      }
+    }
     return res;
   } catch (err) {
     const cached = await cache.match(req.url);
     if (cached) return cached;
     // Offline and never seen: synthesise from an already-open source.
-    const entry = sources.get(sourceUrl(m));
+    const entry = svc.source && sources.get(svc.source);
     const e = entry && (await entry.catch(() => null));
     if (e && e.src && e.src.isOpen) {
-      const id = m.service.image + m.identifier;
-      return new Response(e.src.infoJson(id), { headers: { 'Content-Type': 'application/json', ...CORS } });
+      return new Response(e.src.infoJson(m.base), { headers: { 'Content-Type': 'application/json', ...CORS } });
     }
     throw err;
   }
@@ -207,6 +381,13 @@ async function handleImage(req, url, m) {
   if (!enabled) return fetch(req);
   const cacheKey = url.origin + url.pathname;
   const t0 = performance.now();
+  let svc = { static: false };
+  // With no IIIF server behind a static prefix there is nothing to fall back to.
+  const fallback = (reason) =>
+    svc.static
+      ? (report('errors', cacheKey, { reason }),
+        new Response(`Client-side rendering failed: ${reason}`, { status: 502, headers: { 'Content-Type': 'text/plain', ...CORS } }))
+      : passthrough(req, cacheKey, reason);
 
   try {
     const tiles = await caches.open(TILE_CACHE);
@@ -216,11 +397,14 @@ async function handleImage(req, url, m) {
       return hit;
     }
 
-    await wasmReady;
-    if (wasmBroken || !wasm) return passthrough(req, cacheKey, 'wasm unavailable');
+    svc = await resolveService(m.base);
+    if (!svc.source) return passthrough(req, cacheKey, svc.reason);
 
-    const entry = await getSource(m);
-    if (entry.passthrough) return passthrough(req, cacheKey, entry.reason);
+    await wasmReady;
+    if (wasmBroken || !wasm) return fallback('wasm unavailable');
+
+    const entry = await getSource(svc.source);
+    if (entry.passthrough) return fallback(entry.reason);
 
     const out = await renderWithData(entry, m.params);
     if (out.status === 'ok') {
@@ -248,7 +432,7 @@ async function handleImage(req, url, m) {
     }
     const reason = `${out.status}: ${out.message}`;
     out.free();
-    return passthrough(req, cacheKey, reason);
+    return fallback(reason);
   } catch (err) {
     if (err instanceof WebAssembly.RuntimeError) {
       // A trap leaves the instance in an undefined state; stop using it.
@@ -256,8 +440,8 @@ async function handleImage(req, url, m) {
       sources.clear();
     }
     stats.errors++;
-    console.warn('[iiif-wasm] render failed, using server', cacheKey, err);
-    return passthrough(req, cacheKey, String(err));
+    console.warn('[iiif-wasm] render failed', cacheKey, err);
+    return fallback(String(err));
   }
 }
 
@@ -277,19 +461,14 @@ async function passthrough(req, url, reason) {
 
 const sources = new Map(); // sourceUrl -> Promise<entry>
 
-function sourceUrl(m) {
-  return m.service.source + m.identifier;
-}
-
-function getSource(m) {
-  const key = sourceUrl(m);
+function getSource(key) {
   let p = sources.get(key);
   if (p) {
     sources.delete(key); // refresh LRU position
     sources.set(key, p);
     return p;
   }
-  p = openSource(key, m.identifier).catch((e) => ({ passthrough: true, reason: String(e) }));
+  p = openSource(key).catch((e) => ({ passthrough: true, reason: String(e) }));
   sources.set(key, p);
   while (sources.size > CONFIG.maxOpenSources) {
     const [oldKey, oldP] = sources.entries().next().value;
@@ -299,9 +478,9 @@ function getSource(m) {
   return p;
 }
 
-async function openSource(url, identifier) {
+async function openSource(url) {
   // PDFs are paged by the server (`file.pdf:page:N`); never fetch them raw.
-  if (identifier.includes(':page:') || /\.pdf$/i.test(identifier)) {
+  if (url.includes(':page:') || /\.pdf([?#]|$)/i.test(url)) {
     return { passthrough: true, reason: 'pdf' };
   }
   const validator = await sourceValidator(url);

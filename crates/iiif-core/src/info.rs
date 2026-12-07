@@ -16,6 +16,48 @@ pub struct SizeEntry {
     pub height: u32,
 }
 
+/// A `seeAlso` link (Image API 3, section 5.7). Used to advertise the raw
+/// source file so clients can render tiles themselves.
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkedResource {
+    pub id: String,
+    pub r#type: String,
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<label::Label>,
+}
+
+/// Minimal language map (`{"en": ["..."]}`) without a serde_json dependency.
+pub mod label {
+    use serde::Serialize;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(transparent)]
+    pub struct Label(pub BTreeMap<String, Vec<String>>);
+
+    impl Label {
+        pub fn en(s: &str) -> Self {
+            Label(BTreeMap::from([("en".to_string(), vec![s.to_string()])]))
+        }
+    }
+}
+
+/// MIME type for a source file, from its extension (used for `seeAlso.format`).
+pub fn source_mime(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "tif" | "tiff" | "ptif" => "image/tiff",
+        "jp2" | "j2k" | "jpx" => "image/jp2",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageInfo {
@@ -32,6 +74,8 @@ pub struct ImageInfo {
     pub extra_qualities: Vec<String>,
     pub extra_formats: Vec<String>,
     pub extra_features: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub see_also: Vec<LinkedResource>,
 }
 
 impl ImageInfo {
@@ -79,13 +123,38 @@ impl ImageInfo {
                 "regionSquare".to_string(),
                 "sizeUpscaling".to_string(),
             ],
+            see_also: Vec::new(),
         }
+    }
+}
+
+impl ImageInfo {
+    /// Advertise the raw source file (for client-side rendering).
+    pub fn with_source(mut self, url: String, format: &str) -> Self {
+        self.see_also.push(LinkedResource {
+            id: url,
+            r#type: "Dataset".into(),
+            format: format.into(),
+            label: Some(label::Label::en("Source image")),
+        });
+        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn see_also_source() {
+        let info = ImageInfo::new("x".into(), 10, 10);
+        assert!(info.see_also.is_empty());
+        let info = info.with_source("http://h/source/x.tif".into(), source_mime("x.tif").unwrap());
+        assert_eq!(info.see_also[0].format, "image/tiff");
+        assert_eq!(info.see_also[0].r#type, "Dataset");
+        assert_eq!(source_mime("a/b.JP2"), Some("image/jp2"));
+        assert_eq!(source_mime("doc.pdf"), None);
+    }
 
     #[test]
     fn scale_factors() {
