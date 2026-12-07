@@ -26,6 +26,9 @@
  *   data-no-discover        don't fetch info.json looking for seeAlso sources
  *   data-debug              verbose console logging in the worker
  *   data-badge              show a small live status panel (WASM / cache / server counts)
+ *   data-reload             on a visitor's first page view the worker isn't controlling the page
+ *                 yet, so viewers that start immediately (and can't wait for IIIFWasm.ready)
+ *                 only see what the server publishes. Reload once when the worker takes over.
  *
  * `IIIFWasm.ready` always resolves (never rejects): if Service Workers are
  * unavailable the page simply keeps using the server for every tile.
@@ -72,6 +75,8 @@
     });
   }
 
+  const wasControlled = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+
   const ready = (async () => {
     if (!('serviceWorker' in navigator)) return { active: false, reason: 'Service Workers not supported' };
     if (!window.isSecureContext) return { active: false, reason: 'needs https:// or localhost' };
@@ -96,6 +101,18 @@
       }
       const active = !!navigator.serviceWorker.controller;
       if (active && templates.length) await send({ type: 'configure', templates });
+      if (active && !wasControlled && 'reload' in ds) {
+        // Once per tab session, so a worker that never sticks can't cause a loop.
+        let reloaded = true;
+        try {
+          reloaded = sessionStorage.getItem('iiif-wasm-reloaded') === '1';
+          sessionStorage.setItem('iiif-wasm-reloaded', '1');
+        } catch (_) {}
+        if (!reloaded) {
+          location.reload();
+          return new Promise(() => {}); // the page is going away
+        }
+      }
       return {
         active,
         registration,
