@@ -14,9 +14,11 @@
  * Works in front of ANY IIIF Image API server. For each image service the
  * worker needs the URL of the raw source file, found (in order) from:
  *   1. a template:  prefix "https://iiif.x.org/iiif/3/" -> "https://bucket.s3.amazonaws.com/{id}"
- *   2. discovery:   `seeAlso` in the service's info.json pointing at an image file
- *                   (e.g. { "id": ".../master.tif", "type": "Dataset", "format": "image/tiff" })
+ *   2. discovery:   a source image service in the service's info.json
+ *                   ({ "id": ".../source.tif", "type": "ImageSource1", "profile": SOURCE_PROFILES[0],
+ *                      "format": "image/tiff", "width": W, "height": H }, see docs/source-service.md)
  *   3. nothing found: the request goes to the IIIF server untouched.
+ * A discovered source whose pixel size doesn't match info.json is not used.
  * A template marked `static` needs no IIIF server at all: the worker also
  * answers info.json itself, and there is no server to fall back to.
  *
@@ -31,7 +33,7 @@
  *     template=<prefix>|<source template with {id}>   (repeatable)
  *     static=<prefix>|<source template with {id}>     (repeatable; no IIIF server behind prefix)
  *     service=<prefix>|<source prefix>                (legacy: same as template=<prefix>|<source prefix>{id})
- *     discover=0          disable seeAlso discovery
+ *     discover=0          disable source image service discovery in info.json
  *     upgradeInfo=0       don't add tiles/level 2 features to level 0 info.json
  *     maxPixels=<n>       largest decode/output in pixels (default 40M)
  *     maxSourceMB=<n>     largest non-ranged source to download (default 200)
@@ -49,6 +51,11 @@
 
 const BASE = self.IIIF_WASM_BASE || new URL('.', self.location.href).href;
 importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
+
+// Release version, stamped by scripts/package-client.sh (reported by IIIFWasm.stats()).
+const CLIENT_VERSION = 'dev';
+// Profile URIs that identify a source image service (docs/source-service.md).
+const SOURCE_PROFILES = ['https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md'];
 
 const VERSION = 'v1';
 const TILE_CACHE = `iiif-wasm-tiles-${VERSION}`;
@@ -168,7 +175,7 @@ self.addEventListener('message', (event) => {
           const r = await p.catch((e) => ({ source: null, reason: String(e) }));
           services[base] = r.source ? `${r.via}: ${r.source}` : `server (${r.reason})`;
         }
-        reply({ enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], services, recentFallbacks });
+        reply({ version: CLIENT_VERSION, enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], services, recentFallbacks });
         break;
       }
       case 'set-enabled':
@@ -272,7 +279,7 @@ self.addEventListener('fetch', (event) => {
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-IIIF-Renderer' };
 
 // ---------------------------------------------------------------------------
-// Source resolution: template -> seeAlso discovery -> none
+// Source resolution: template -> source image service in info.json -> none
 // ---------------------------------------------------------------------------
 
 const serviceCache = new Map(); // image service base -> Promise<{ source, via, static, reason }>
@@ -299,22 +306,42 @@ async function resolveServiceUncached(base) {
   }
   if (!CONFIG.discover) return { source: null, reason: 'no template' };
   const info = await fetchInfoJson(`${base}/info.json`);
-  const source = seeAlsoSource(info, `${base}/info.json`);
-  return source ? { source, via: 'seeAlso' } : { source: null, reason: 'no seeAlso source in info.json' };
+  return discoverSource(info, `${base}/info.json`);
 }
 
-/** Pick an image file advertised in info.json `seeAlso` (Image API 3) or `seeAlso`/`rendering` (v2). */
-function seeAlsoSource(info, infoUrl) {
-  if (!info || typeof info !== 'object') return null;
-  const links = [].concat(info.seeAlso || [], info.rendering || []);
-  const isImage = (l) => /^image\//.test(l.format || '') && !/svg/.test(l.format || '');
-  const rank = (l) => (/(tiff|jp2|jpx)/.test(l.format) ? 0 : 1); // prefer masters over derivatives
-  const candidates = links.filter((l) => l && (l.id || l['@id']) && isImage(l)).sort((a, b) => rank(a) - rank(b));
-  const c = candidates[0];
-  return c ? new URL(c.id || c['@id'], infoUrl).href : null;
+/**
+ * The source image service advertised in info.json (`profile` in
+ * SOURCE_PROFILES, docs/source-service.md), as a resolution:
+ *   { source, via: 'service', expect: { width, height } }  or  { source: null, reason }.
+ * `expect` is the full-resolution size the file must have to be used.
+ */
+function discoverSource(info, infoUrl) {
+  if (!info || typeof info !== 'object') return { source: null, reason: 'unreadable info.json' };
+  const id = (o) => o.id || o['@id'];
+  const size = (o) => (Number.isInteger(o.width) && Number.isInteger(o.height) ? { width: o.width, height: o.height } : null);
+  const infoSize = size(info);
+
+  const profiles = (s) => [].concat(s.profile || []);
+  const svc = [].concat(info.service || []).find((s) => s && id(s) && profiles(s).some((p) => SOURCE_PROFILES.includes(p)));
+  if (!svc) return { source: null, reason: 'no source image service in info.json' };
+  const declared = size(svc);
+  if (declared && infoSize && (declared.width !== infoSize.width || declared.height !== infoSize.height)) {
+    return { source: null, reason: `source service is ${declared.width}x${declared.height}, info.json ${infoSize.width}x${infoSize.height}` };
+  }
+  return { source: new URL(id(svc), infoUrl).href, via: 'service', expect: declared || infoSize };
 }
 
-/** info.json for discovery: network first (it may have gained a seeAlso), cache when offline. */
+/** Why an opened source can't stand in for its image service, or null if it can. */
+function sizeMismatch(entry, expect) {
+  if (!expect || !entry.src) return null;
+  const { width, height } = entry.src;
+  if (!width || !height) return null; // not known until opened; open() ran in openSource
+  return width === expect.width && height === expect.height
+    ? null
+    : `source is ${width}x${height}, info.json ${expect.width}x${expect.height}`;
+}
+
+/** info.json for discovery: network first (it may have gained a source), cache when offline. */
 async function fetchInfoJson(url) {
   const cache = await caches.open(META_CACHE);
   let res;
@@ -356,17 +383,16 @@ async function handleInfo(req, m) {
     if (res.ok && res.type !== 'opaque') {
       cache.put(req.url, res.clone()).catch(() => {});
       const info = await res.clone().json().catch(() => null);
-      let source = svc.source;
+      let resolved = svc;
       // A fresh info.json is authoritative for discovery: (re)prime the
       // resolution so tiles don't refetch it and stale verdicts are replaced.
       if (CONFIG.discover && !templateFor(m.base)) {
-        source = seeAlsoSource(info, req.url);
-        const r = source ? { source, via: 'seeAlso' } : { source: null, reason: 'no seeAlso source in info.json' };
-        serviceCache.set(m.base, Promise.resolve(r));
-        if (source) noSource.delete(m.base);
+        resolved = discoverSource(info, req.url);
+        serviceCache.set(m.base, Promise.resolve(resolved));
+        if (resolved.source) noSource.delete(m.base);
         else noSource.add(m.base);
       }
-      const upgraded = info && source ? await upgradeInfo(info, source) : null;
+      const upgraded = info && resolved.source ? await upgradeInfo(info, resolved) : null;
       if (upgraded) return upgraded;
     }
     return res;
@@ -374,8 +400,8 @@ async function handleInfo(req, m) {
     const cached = await cache.match(req.url);
     if (cached) {
       const info = await cached.clone().json().catch(() => null);
-      const source = svc.source || seeAlsoSource(info, req.url);
-      return (info && source && (await upgradeInfo(info, source))) || cached;
+      const resolved = svc.source ? svc : discoverSource(info, req.url);
+      return (info && resolved.source && (await upgradeInfo(info, resolved))) || cached;
     }
     // Offline and never seen: synthesise from an already-open source.
     const entry = svc.source && sources.get(svc.source);
@@ -394,12 +420,14 @@ const LEVEL2_FEATURES = [
 
 /**
  * A static level 0 service (e.g. GitHub Pages) can publish just preview sizes
- * plus a `seeAlso` source. For pages controlled by this worker we can do
- * better: declare a tile grid and level 2 features, which the worker renders.
- * Only done when the source actually opens, so a viewer is never promised
- * tiles that would 404. Returns null to leave the response untouched.
+ * plus a source image service. For pages controlled by this worker we
+ * can do better: declare a tile grid and level 2 features, which the worker
+ * renders. Only done when the source actually opens and has the right size,
+ * so a viewer is never promised tiles that would 404.
+ * `resolved` is a resolution ({ source, expect }). Returns null to leave the
+ * response untouched.
  */
-async function upgradeInfo(info, source) {
+async function upgradeInfo(info, resolved) {
   if (!CONFIG.upgradeInfo || !enabled) return null;
   const tiled = Array.isArray(info.tiles) && info.tiles.length > 0;
   const level0 = /level0/.test(String(info.profile || ''));
@@ -408,8 +436,8 @@ async function upgradeInfo(info, source) {
   try {
     await wasmReady;
     if (wasmBroken || !wasm) return null;
-    const entry = await getSource(source);
-    if (entry.passthrough) return null;
+    const entry = await getSource(resolved.source);
+    if (entry.passthrough || sizeMismatch(entry, resolved.expect)) return null;
   } catch {
     return null;
   }
@@ -456,6 +484,13 @@ async function handleImage(req, url, m) {
 
     const entry = await getSource(svc.source);
     if (entry.passthrough) return fallback(entry.reason);
+    const mismatch = sizeMismatch(entry, svc.expect);
+    if (mismatch) {
+      // Never render this service from that file (also shown by IIIFWasm.stats()).
+      serviceCache.set(m.base, Promise.resolve({ source: null, reason: mismatch }));
+      noSource.add(m.base);
+      return fallback(mismatch);
+    }
 
     // Rendered tiles are keyed by the source's validator, so republishing a
     // changed master never serves tiles rendered from the old one.
