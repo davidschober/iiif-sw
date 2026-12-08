@@ -17,8 +17,8 @@ own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
 
-Current release: **client-v0.1.0**, sha256
-`ea0b075269ff0be64069a35c4db2469d3337f1c101bbd591c04529d1d76fcace`.
+Current release: **client-v0.1.1**, sha256
+`de1722159f10d7dc93e3c5c48d4dacce82a313a16e435accf5fefc288d49993b`.
 
 ## Shipping a new version
 
