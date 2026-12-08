@@ -545,7 +545,10 @@ async function openSource(url) {
     return { passthrough: true, reason: 'pdf' };
   }
   const validator = await sourceValidator(url);
-  const entry = { url, inflight: new Map(), validator, src: null };
+  // The validator ends with the HEAD Content-Length: the file size when a
+  // cross-origin host doesn't expose Content-Range (e.g. GitHub Pages).
+  const length = Number(validator.slice(validator.lastIndexOf('|') + 1)) || null;
+  const entry = { url, inflight: new Map(), validator, length, src: null };
 
   const first = await fetchBlockRange(entry, 0, 0, true);
   const total = first.total;
@@ -683,9 +686,15 @@ async function fetchBlockRange(entry, a, b, isFirst) {
   let total;
   let offset = start;
   if (res.status === 206) {
-    const cr = res.headers.get('content-range') || '';
-    total = Number(cr.split('/')[1]);
-    if (!Number.isFinite(total)) throw new Error('missing Content-Range total');
+    // Cross-origin, Content-Range is only readable if the host lists it in
+    // Access-Control-Expose-Headers; fall back to the HEAD Content-Length
+    // (always readable). The offset is the one we asked for.
+    const cr = res.headers.get('content-range');
+    total = cr ? Number(cr.split('/')[1]) : entry.length;
+    if (!Number.isFinite(total) || total <= 0) {
+      throw new Error('206 without a readable Content-Range or Content-Length (expose Content-Range via CORS)');
+    }
+    if (cr && !cr.startsWith(`bytes ${start}-`)) throw new Error(`unexpected Content-Range ${cr}`);
   } else {
     // Server ignored the Range header and sent the whole file.
     total = bytes.byteLength;
