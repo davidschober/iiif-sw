@@ -79,14 +79,10 @@ things a client can use to gain functionality, and an entry with its own
 
 ## Compatibility
 
-Client 0.1.x discovered sources from a `seeAlso` entry with an image `format`
-(`"type": "Dataset"`). Publishers (absolutezero, the rust-iiif server) emit
-**both** for now, so:
-
-| | data with `service` + `seeAlso` | data with `seeAlso` only |
-| --- | --- | --- |
-| client 0.2+ | uses `service` | uses `seeAlso` (fallback) |
-| client 0.1.x | uses `seeAlso` (ignores `service`) | uses `seeAlso` |
-
-Every combination renders, so a site can roll back its client or its data
-independently. The `seeAlso` entry can be dropped once no site pins 0.1.x.
+Client 0.1.x found sources through a `seeAlso` entry with an image `format`.
+Since 0.2.0 only this service is read, and publishers (absolutezero, the
+rust-iiif server) emit only this service. A client and data from different
+sides of that change don't break anything: the worker finds no source and
+leaves the service alone, so viewers show the published previews (or the
+server's tiles) without client-side rendering. Upgrade, or roll back, a site's
+client and data together.

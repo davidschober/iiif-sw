@@ -15,10 +15,8 @@
  * worker needs the URL of the raw source file, found (in order) from:
  *   1. a template:  prefix "https://iiif.x.org/iiif/3/" -> "https://bucket.s3.amazonaws.com/{id}"
  *   2. discovery:   a source image service in the service's info.json
- *                   ({ "id": ".../source.tif", "type": "ImageSource1", "profile": SOURCE_PROFILE,
- *                      "format": "image/tiff", "width": W, "height": H }, see docs/source-service.md),
- *                   or, as used by 0.1.x, a `seeAlso` image link
- *                   (e.g. { "id": ".../master.tif", "type": "Dataset", "format": "image/tiff" })
+ *                   ({ "id": ".../source.tif", "type": "ImageSource1", "profile": SOURCE_PROFILES[0],
+ *                      "format": "image/tiff", "width": W, "height": H }, see docs/source-service.md)
  *   3. nothing found: the request goes to the IIIF server untouched.
  * A discovered source whose pixel size doesn't match info.json is not used.
  * A template marked `static` needs no IIIF server at all: the worker also
@@ -35,7 +33,7 @@
  *     template=<prefix>|<source template with {id}>   (repeatable)
  *     static=<prefix>|<source template with {id}>     (repeatable; no IIIF server behind prefix)
  *     service=<prefix>|<source prefix>                (legacy: same as template=<prefix>|<source prefix>{id})
- *     discover=0          disable discovery from info.json (service / seeAlso)
+ *     discover=0          disable source image service discovery in info.json
  *     upgradeInfo=0       don't add tiles/level 2 features to level 0 info.json
  *     maxPixels=<n>       largest decode/output in pixels (default 40M)
  *     maxSourceMB=<n>     largest non-ranged source to download (default 200)
@@ -281,7 +279,7 @@ self.addEventListener('fetch', (event) => {
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-IIIF-Renderer' };
 
 // ---------------------------------------------------------------------------
-// Source resolution: template -> seeAlso discovery -> none
+// Source resolution: template -> source image service in info.json -> none
 // ---------------------------------------------------------------------------
 
 const serviceCache = new Map(); // image service base -> Promise<{ source, via, static, reason }>
@@ -312,10 +310,9 @@ async function resolveServiceUncached(base) {
 }
 
 /**
- * The source file advertised in info.json, as a resolution:
- *   { source, via: 'service' | 'seeAlso', expect: { width, height } }  or  { source: null, reason }.
- * 1. a source image service (`profile` in SOURCE_PROFILES, docs/source-service.md)
- * 2. fallback (0.1.x data): an image file in `seeAlso` (Image API 3) or `seeAlso`/`rendering` (v2)
+ * The source image service advertised in info.json (`profile` in
+ * SOURCE_PROFILES, docs/source-service.md), as a resolution:
+ *   { source, via: 'service', expect: { width, height } }  or  { source: null, reason }.
  * `expect` is the full-resolution size the file must have to be used.
  */
 function discoverSource(info, infoUrl) {
@@ -326,20 +323,12 @@ function discoverSource(info, infoUrl) {
 
   const profiles = (s) => [].concat(s.profile || []);
   const svc = [].concat(info.service || []).find((s) => s && id(s) && profiles(s).some((p) => SOURCE_PROFILES.includes(p)));
-  if (svc) {
-    const declared = size(svc);
-    if (declared && infoSize && (declared.width !== infoSize.width || declared.height !== infoSize.height)) {
-      return { source: null, reason: `source service is ${declared.width}x${declared.height}, info.json ${infoSize.width}x${infoSize.height}` };
-    }
-    return { source: new URL(id(svc), infoUrl).href, via: 'service', expect: declared || infoSize };
+  if (!svc) return { source: null, reason: 'no source image service in info.json' };
+  const declared = size(svc);
+  if (declared && infoSize && (declared.width !== infoSize.width || declared.height !== infoSize.height)) {
+    return { source: null, reason: `source service is ${declared.width}x${declared.height}, info.json ${infoSize.width}x${infoSize.height}` };
   }
-
-  const links = [].concat(info.seeAlso || [], info.rendering || []);
-  const isImage = (l) => /^image\//.test(l.format || '') && !/svg/.test(l.format || '');
-  const rank = (l) => (/(tiff|jp2|jpx)/.test(l.format) ? 0 : 1); // prefer masters over derivatives
-  const c = links.filter((l) => l && id(l) && isImage(l)).sort((a, b) => rank(a) - rank(b))[0];
-  if (c) return { source: new URL(id(c), infoUrl).href, via: 'seeAlso', expect: infoSize };
-  return { source: null, reason: 'no source service or seeAlso image in info.json' };
+  return { source: new URL(id(svc), infoUrl).href, via: 'service', expect: declared || infoSize };
 }
 
 /** Why an opened source can't stand in for its image service, or null if it can. */
@@ -352,7 +341,7 @@ function sizeMismatch(entry, expect) {
     : `source is ${width}x${height}, info.json ${expect.width}x${expect.height}`;
 }
 
-/** info.json for discovery: network first (it may have gained a seeAlso), cache when offline. */
+/** info.json for discovery: network first (it may have gained a source), cache when offline. */
 async function fetchInfoJson(url) {
   const cache = await caches.open(META_CACHE);
   let res;
@@ -431,7 +420,7 @@ const LEVEL2_FEATURES = [
 
 /**
  * A static level 0 service (e.g. GitHub Pages) can publish just preview sizes
- * plus a source (service or `seeAlso`). For pages controlled by this worker we
+ * plus a source image service. For pages controlled by this worker we
  * can do better: declare a tile grid and level 2 features, which the worker
  * renders. Only done when the source actually opens and has the right size,
  * so a viewer is never promised tiles that would 404.

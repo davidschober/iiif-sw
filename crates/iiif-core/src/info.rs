@@ -16,17 +16,6 @@ pub struct SizeEntry {
     pub height: u32,
 }
 
-/// A `seeAlso` link (Image API 3, section 5.7). Used to advertise the raw
-/// source file so clients can render tiles themselves.
-#[derive(Debug, Clone, Serialize)]
-pub struct LinkedResource {
-    pub id: String,
-    pub r#type: String,
-    pub format: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<label::Label>,
-}
-
 /// Profile URI of the source image service (docs/source-service.md).
 pub const SOURCE_SERVICE_PROFILE: &str = "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md";
 
@@ -59,7 +48,7 @@ pub mod label {
     }
 }
 
-/// MIME type for a source file, from its extension (used for `seeAlso.format`).
+/// MIME type for a source file, from its extension (the source service's `format`).
 pub fn source_mime(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -90,8 +79,6 @@ pub struct ImageInfo {
     pub extra_qualities: Vec<String>,
     pub extra_formats: Vec<String>,
     pub extra_features: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub see_also: Vec<LinkedResource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub service: Vec<SourceService>,
 }
@@ -141,30 +128,23 @@ impl ImageInfo {
                 "regionSquare".to_string(),
                 "sizeUpscaling".to_string(),
             ],
-            see_also: Vec::new(),
             service: Vec::new(),
         }
     }
 }
 
 impl ImageInfo {
-    /// Advertise the raw source file (for client-side rendering): as a source
-    /// image service (client 0.2+) and, for 0.1.x clients, as `seeAlso`.
+    /// Advertise the raw source file as a source image service, for
+    /// client-side rendering (docs/source-service.md).
     pub fn with_source(mut self, url: String, format: &str) -> Self {
         self.service.push(SourceService {
-            id: url.clone(),
+            id: url,
             r#type: "ImageSource1".into(),
             profile: SOURCE_SERVICE_PROFILE.into(),
             format: format.into(),
             width: self.width,
             height: self.height,
             label: label::Label::en("Source image for client-side rendering"),
-        });
-        self.see_also.push(LinkedResource {
-            id: url,
-            r#type: "Dataset".into(),
-            format: format.into(),
-            label: Some(label::Label::en("Source image")),
         });
         self
     }
@@ -175,12 +155,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn see_also_source() {
+    fn source_service() {
         let info = ImageInfo::new("x".into(), 10, 10);
-        assert!(info.see_also.is_empty() && info.service.is_empty());
+        assert!(info.service.is_empty());
         let info = info.with_source("http://h/source/x.tif".into(), source_mime("x.tif").unwrap());
-        assert_eq!(info.see_also[0].format, "image/tiff");
-        assert_eq!(info.see_also[0].r#type, "Dataset");
+        assert_eq!(info.service.len(), 1);
         let svc = &info.service[0];
         assert_eq!((svc.r#type.as_str(), svc.profile.as_str()), ("ImageSource1", SOURCE_SERVICE_PROFILE));
         assert_eq!((svc.id.as_str(), svc.format.as_str()), ("http://h/source/x.tif", "image/tiff"));
@@ -191,7 +170,7 @@ mod tests {
 
     /// The exact JSON the server publishes (docs/source-service.md).
     #[test]
-    fn source_advertised_as_service_and_see_also() {
+    fn source_service_json() {
         let info = ImageInfo::new("http://h/iiif/x.tif".into(), 6000, 4000)
             .with_source("http://h/source/x.tif".into(), "image/tiff");
         let v = serde_json::to_value(&info).unwrap();
@@ -207,10 +186,8 @@ mod tests {
                 "label": { "en": ["Source image for client-side rendering"] }
             }])
         );
-        // Kept for client 0.1.x.
-        assert_eq!(v["seeAlso"][0]["id"], "http://h/source/x.tif");
-        assert_eq!(v["seeAlso"][0]["type"], "Dataset");
-        // Neither appears without a source.
+        assert!(v.get("seeAlso").is_none());
+        // No service without a source.
         let bare = serde_json::to_value(ImageInfo::new("x".into(), 1, 1)).unwrap();
         assert!(bare.get("service").is_none() && bare.get("seeAlso").is_none());
     }

@@ -12,8 +12,8 @@ and download it at build time, so they never need a Rust toolchain.
 | https://davidschober.github.io/canopy-absolute-zero/ | [davidschober/canopy-absolute-zero](https://github.com/davidschober/canopy-absolute-zero) | Canopy site over the absolutezero collection; only change is the WASM shim | `iiifWasm` in `package.json` |
 
 How they connect: absolutezero publishes static level 0 `info.json` files that
-advertise each image's TIFF, as a source image service
-([source-service.md](source-service.md)) and, for 0.1.x clients, as `seeAlso`. Pages that load the client (absolutezero's
+advertise each image's TIFF as a source image service
+([source-service.md](source-service.md)). Pages that load the client (absolutezero's
 own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
@@ -38,17 +38,20 @@ A wrong sha256 fails the build on purpose; neither site runs an unverified clien
 
 ## Rolling back
 
-Every client version works with every absolutezero build (see the compatibility
-table in [source-service.md](source-service.md)), so the client and the data
-roll back independently, one site at a time. Releases are never deleted or
-re-tagged: rolling back means pinning an older one.
+Releases are never deleted or re-tagged: rolling back means pinning an older
+one. A client only renders data in the format it reads (0.1.x: `seeAlso`;
+0.2+: the source image service, [source-service.md](source-service.md)). A
+mismatch never breaks a page, it just means previews only (no deep zoom) for
+the images involved, so roll a site's client and data back **together**.
 
 | Rollback | How | Takes effect |
 | --- | --- | --- |
-| Canopy client | `git revert` the pin commit in canopy-absolute-zero and push to `main` | after the Pages deploy (~1 min) |
-| absolutezero client | PR reverting `DEFAULT_PIN` (or set `iiif_wasm:` in `config.yml` to the old version + sha256) | after merge + deploy |
-| absolutezero data | `git revert` the data PR's merge commit (via a PR); the next build republishes the old `info.json` | after merge + deploy |
-| rust-iiif server | revert the change and redeploy; clients fall back to `seeAlso` | on deploy |
+| absolutezero (client + data) | PR reverting the merge of the PR that changed both (pin in `src/iiif_pages/client.py` and `info.json` output); the next build republishes both | after merge + deploy |
+| Canopy client | PR reverting the pin commit in canopy-absolute-zero. Canopy renders whatever format absolutezero currently publishes, so its pin has to follow absolutezero's | after merge + deploy (~1 min) |
+| rust-iiif server | revert the change and redeploy; clients on the other side of the change use the server's own tiles | on deploy |
+
+For the 0.2.0 change: ship absolutezero (data + pin in one PR) first, then
+Canopy's pin. Between the two deploys Canopy shows previews only.
 
 Visitors pick up the rolled-back worker on their next normal page load:
 browsers re-check Service Worker scripts (including the imported `sw.js`) on
@@ -87,7 +90,7 @@ In the browser console on any page that loads the client:
 ```js
 await IIIFWasm.stats()
 // stats.wasm: tiles rendered in the browser; stats.server: passed through
-// services: how each image service resolved (template / seeAlso / server)
+// services: how each image service resolved (template / service / server)
 // recentFallbacks: the last few requests that went to the server, with reasons
 ```
 

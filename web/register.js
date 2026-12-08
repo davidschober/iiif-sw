@@ -11,8 +11,8 @@
  *                 Map image services to raw source files, e.g.
  *                 "https://iiif.x.org/iiif/3/|https://bucket.s3.amazonaws.com/{id}".
  *                 Separate several pairs with spaces. Without a template the worker
- *                 looks for a source image service (or a `seeAlso` image link) in each
- *                 service's info.json (docs/source-service.md).
+ *                 looks for a source image service in each service's info.json
+ *                 (docs/source-service.md).
  *   data-static="<prefix>|<source template>"   like data-template, but there is no IIIF
  *                 server behind the prefix: the worker also answers info.json.
  *   data-service="<prefix>|<source prefix>"    shorthand for data-template="<prefix>|<source prefix>{id}"

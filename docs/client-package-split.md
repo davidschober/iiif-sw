@@ -12,12 +12,11 @@ Worker must be same-origin with the page: each website hosts a two-line shim and
 ## Done in this repo
 
 1. **Pluggable source resolution** in `web/sw.js`, per image service:
-   template → discovery in `info.json` (source image service, then `seeAlso`) → pass through to the server. A static template
+   template → source image service in `info.json` → pass through to the server. A static template
    (`data-static`) means there is no IIIF server: the worker synthesises `info.json` and has no fallback.
    Templates can arrive at runtime (`postMessage` `configure`, persisted) so the worker URL stays stable.
 2. **This server advertises its master** in `info.json` when `[wasm] serve_source = true`: as a source
-   image service (`ImageSource1`, [source-service.md](source-service.md), client 0.2+) and as `seeAlso`
-   (`type: Dataset`, client 0.1.x). This is the opt-in convention other IIIF servers can adopt.
+   image service (`ImageSource1`, [source-service.md](source-service.md)). This is the opt-in convention other IIIF servers can adopt.
 3. **Proven without a IIIF server**: `web/examples/static.html` against a plain static Range+CORS host on
    another origin (OpenSeadragon + `<img>`; 50 tiles, 0 errors). Also tested: the cross-origin shim
    (`data-sw` + `self.IIIF_WASM_BASE`) from a page on another origin.
@@ -27,7 +26,7 @@ Worker must be same-origin with the page: each website hosts a two-line shim and
 | New repo / npm package (e.g. `iiif-wasm`) | This repo (reference server) |
 | :--- | :--- |
 | `crates/iiif-core` (also published to crates.io) | depends on `iiif-core` (crates.io or git) for output parity |
-| `crates/iiif-wasm`, `sw.js`, `register.js`, built `pkg/` | `/source` + Range, `seeAlso` in `info.json` |
+| `crates/iiif-wasm`, `sw.js`, `register.js`, built `pkg/` | `/source` + Range, source image service in `info.json` |
 | viewer examples against static/public manifests and a static bucket | manifests, caching, PDF, server-side fallback rendering |
 
 Checklist:
@@ -46,4 +45,3 @@ Checklist:
 - Egress moves to whoever hosts the masters; whole-file formats are costly for bots and fresh profiles.
 - Should the source image service (`ImageSource1`) be registered as a IIIF community extension? Its
   profile URI points into this repo and will need a stable home when the client moves out.
-- When can publishers stop emitting `seeAlso`? Once no site pins client 0.1.x.
