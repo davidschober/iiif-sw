@@ -12,11 +12,12 @@ Worker must be same-origin with the page: each website hosts a two-line shim and
 ## Done in this repo
 
 1. **Pluggable source resolution** in `web/sw.js`, per image service:
-   template → `seeAlso` discovery in `info.json` → pass through to the server. A static template
+   template → discovery in `info.json` (source image service, then `seeAlso`) → pass through to the server. A static template
    (`data-static`) means there is no IIIF server: the worker synthesises `info.json` and has no fallback.
    Templates can arrive at runtime (`postMessage` `configure`, persisted) so the worker URL stays stable.
-2. **This server advertises its master** via `seeAlso` (`type: Dataset`, image `format`) in `info.json`
-   when `[wasm] serve_source = true`. This is the opt-in convention other IIIF servers can adopt.
+2. **This server advertises its master** in `info.json` when `[wasm] serve_source = true`: as a source
+   image service (`ImageSource1`, [source-service.md](source-service.md), client 0.2+) and as `seeAlso`
+   (`type: Dataset`, client 0.1.x). This is the opt-in convention other IIIF servers can adopt.
 3. **Proven without a IIIF server**: `web/examples/static.html` against a plain static Range+CORS host on
    another origin (OpenSeadragon + `<img>`; 50 tiles, 0 errors). Also tested: the cross-origin shim
    (`data-sw` + `self.IIIF_WASM_BASE`) from a page on another origin.
@@ -40,7 +41,9 @@ Checklist:
 ## Open questions / risks
 
 - Many institutions store JPEG 2000, so ranged JP2 (`docs/jp2-range-requests.md`) becomes central.
-- IIIF Auth: the client must never route around access control. `seeAlso` opt-in keeps the publisher in
+- IIIF Auth: the client must never route around access control. Advertising the source is opt-in, which keeps the publisher in
   control; credentialed sources would need `credentials: 'include'` and non-wildcard CORS.
 - Egress moves to whoever hosts the masters; whole-file formats are costly for bots and fresh profiles.
-- Should `seeAlso` with `type: Dataset` be proposed to the IIIF community as a documented pattern?
+- Should the source image service (`ImageSource1`) be registered as a IIIF community extension? Its
+  profile URI points into this repo and will need a stable home when the client moves out.
+- When can publishers stop emitting `seeAlso`? Once no site pins client 0.1.x.

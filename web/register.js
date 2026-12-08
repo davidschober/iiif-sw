@@ -11,7 +11,8 @@
  *                 Map image services to raw source files, e.g.
  *                 "https://iiif.x.org/iiif/3/|https://bucket.s3.amazonaws.com/{id}".
  *                 Separate several pairs with spaces. Without a template the worker
- *                 looks for a `seeAlso` image link in each service's info.json.
+ *                 looks for a source image service (or a `seeAlso` image link) in each
+ *                 service's info.json (docs/source-service.md).
  *   data-static="<prefix>|<source template>"   like data-template, but there is no IIIF
  *                 server behind the prefix: the worker also answers info.json.
  *   data-service="<prefix>|<source prefix>"    shorthand for data-template="<prefix>|<source prefix>{id}"
@@ -23,7 +24,7 @@
  *                 the worker's own directory if the server doesn't allow it; the shim's
  *                 directory when data-sw is used, e.g. a GitHub Pages project path)
  *   data-max-pixels="40000000"
- *   data-no-discover        don't fetch info.json looking for seeAlso sources
+ *   data-no-discover        don't fetch info.json looking for source files
  *   data-debug              verbose console logging in the worker
  *   data-badge              show a small live status panel (WASM / cache / server counts)
  *   data-reload             on a visitor's first page view the worker isn't controlling the page
@@ -126,7 +127,7 @@
 
   const api = {
     ready,
-    /** { enabled, stats, config, wasm, sources } from the worker. */
+    /** { version, enabled, stats, config, wasm, sources, services } from the worker. */
     stats: () => send({ type: 'stats' }),
     /** Turn client-side rendering on/off (persists across reloads). */
     setEnabled: (value) => send({ type: 'set-enabled', value }),

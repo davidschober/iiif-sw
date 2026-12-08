@@ -22,6 +22,9 @@ mkdir -p "$STAGE/iiif-wasm/pkg" dist
 cp web/sw.js web/register.js "$STAGE/iiif-wasm/"
 cp web/pkg/iiif_wasm.js web/pkg/iiif_wasm_bg.wasm "$STAGE/iiif-wasm/pkg/"
 echo "$VERSION" > "$STAGE/iiif-wasm/VERSION"
+# Stamp the version into the worker so IIIFWasm.stats() reports it.
+grep -q "^const CLIENT_VERSION = 'dev';$" "$STAGE/iiif-wasm/sw.js" || { echo "sw.js: CLIENT_VERSION placeholder not found" >&2; exit 1; }
+sed "s/^const CLIENT_VERSION = 'dev';$/const CLIENT_VERSION = '$VERSION';/" "$STAGE/iiif-wasm/sw.js" > "$STAGE/sw.js" && mv "$STAGE/sw.js" "$STAGE/iiif-wasm/sw.js"
 
 OUT="dist/iiif-wasm-client-$VERSION.tar.gz"
 # Deterministic archive metadata (order, owner, mtime) so identical inputs give identical tarballs.

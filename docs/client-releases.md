@@ -11,8 +11,9 @@ and download it at build time, so they never need a Rust toolchain.
 | https://davidschober.github.io/absolutezero/ | [davidschober/absolutezero](https://github.com/davidschober/absolutezero) | `tiles: browser`: one pyramidal TIFF + previews per image; demos at `/demo/` (Mirador, Clover, UV, `<img>`) | `DEFAULT_PIN` in `src/iiif_pages/client.py` (or `iiif_wasm:` in `config.yml`) |
 | https://davidschober.github.io/canopy-absolute-zero/ | [davidschober/canopy-absolute-zero](https://github.com/davidschober/canopy-absolute-zero) | Canopy site over the absolutezero collection; only change is the WASM shim | `iiifWasm` in `package.json` |
 
-How they connect: absolutezero publishes static level 0 `info.json` files with a
-`seeAlso` link to each image's TIFF. Pages that load the client (absolutezero's
+How they connect: absolutezero publishes static level 0 `info.json` files that
+advertise each image's TIFF, as a source image service
+([source-service.md](source-service.md)) and, for 0.1.x clients, as `seeAlso`. Pages that load the client (absolutezero's
 own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
@@ -34,6 +35,37 @@ Current release: **client-v0.1.1**, sha256
    deploys it. Canopy: push to `main`, which deploys it.
 
 A wrong sha256 fails the build on purpose; neither site runs an unverified client.
+
+## Rolling back
+
+Every client version works with every absolutezero build (see the compatibility
+table in [source-service.md](source-service.md)), so the client and the data
+roll back independently, one site at a time. Releases are never deleted or
+re-tagged: rolling back means pinning an older one.
+
+| Rollback | How | Takes effect |
+| --- | --- | --- |
+| Canopy client | `git revert` the pin commit in canopy-absolute-zero and push to `main` | after the Pages deploy (~1 min) |
+| absolutezero client | PR reverting `DEFAULT_PIN` (or set `iiif_wasm:` in `config.yml` to the old version + sha256) | after merge + deploy |
+| absolutezero data | `git revert` the data PR's merge commit (via a PR); the next build republishes the old `info.json` | after merge + deploy |
+| rust-iiif server | revert the change and redeploy; clients fall back to `seeAlso` | on deploy |
+
+Visitors pick up the rolled-back worker on their next normal page load:
+browsers re-check Service Worker scripts (including the imported `sw.js`) on
+navigation, and the worker activates immediately. Check with
+`(await IIIFWasm.stats()).version` (0.1.x reports nothing). Emergency stop for one browser: `IIIFWasm.setEnabled(false)` in the console
+(or `?iiif-wasm=off` on a single request).
+
+Last resort for everyone (not yet exercised): removing the `register.js` tag is
+**not** enough, because an installed worker keeps running. Replace the site's
+`iiif-sw.js` shim with a worker that unregisters itself, and remove the tag:
+
+```js
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.registration.unregister()));
+```
+
+Pages then use the published previews only, like any viewer without the worker.
 
 ## Trying an unreleased client locally
 
