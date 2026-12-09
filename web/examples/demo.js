@@ -7,6 +7,7 @@
   const root = new URL('..', document.currentScript.src).href;
   const PAGES = [
     ['', 'Overview'],
+    ['examples/img.html', '<img> tags'],
     ['examples/mirador.html', 'Mirador'],
     ['examples/clover.html', 'Clover'],
     ['examples/uv.html', 'Universal Viewer'],
@@ -22,7 +23,7 @@
       `<a class="brand" href="${root}">iiif-sw</a><nav>` +
       PAGES.map(([href, label]) => {
         const url = new URL(href, root).href;
-        return `<a href="${url}"${url === here ? ' aria-current="page"' : ''}>${label}</a>`;
+        return `<a href="${url}"${url === here ? ' aria-current="page"' : ''}>${label.replace('<', '&lt;')}</a>`;
       }).join('') +
       '<a href="https://github.com/davidschober/iiif-sw">GitHub</a></nav>';
     document.body.prepend(el);

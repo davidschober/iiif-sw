@@ -5,7 +5,7 @@ Client-side IIIF Image API rendering in a Service Worker. Add one script tag to 
 rendered **in the browser** by a Rust → WebAssembly build of the IIIF image pipeline, reading
 byte ranges straight from the source file.
 
-**Demos:** https://davidschober.github.io/iiif-sw/ (Mirador, Clover, Universal Viewer, a
+**Demos:** https://davidschober.github.io/iiif-sw/ (plain [`<img>` tags](https://davidschober.github.io/iiif-sw/examples/img.html), Mirador, Clover, Universal Viewer, a
 [Canopy site](https://davidschober.github.io/canopy-nara/), and a page with no IIIF server at all).
 
 ## In short
@@ -172,7 +172,7 @@ cargo run -p iiif-wasm --example render --release -- sample.tif 0,0,1024,1024/51
   with servers (rust-iiif depends on it by git tag) so client and server output agree.
 - `crates/iiif-wasm`: the renderer (`image`, `tiff`, `hayro-jpeg2000`, `wasm-bindgen`).
 - `web/sw.js`, `web/register.js`: the Service Worker and the page-side loader.
-- `web/index.html`, `web/examples/`: the demo site (overview, Mirador, Clover, UV, no-server), published to
+- `web/index.html`, `web/examples/`: the demo site (overview, plain `<img>` tags, Mirador, Clover, UV, no-server), published to
   GitHub Pages by `.github/workflows/pages.yml`. The viewers load the absolutezero-nara collection.
 - `docs/`: the source image service spec, the release runbook, the npm plan, ranged JPEG 2000.
 

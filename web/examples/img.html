@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plain img tags · iiif-sw</title>
+  <link rel="stylesheet" href="common.css">
+  <!-- The whole integration. data-reload reloads once on a first visit, so the
+       worker is already in charge when the <img> tags below make their requests. -->
+  <script src="../register.js" data-reload data-badge></script>
+  <script src="demo.js"></script>
+  <style>
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+    figure { margin: 0; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    figure img { display: block; width: 100%; height: 190px; object-fit: contain; border-radius: 6px;
+      background: repeating-conic-gradient(#8882 0% 25%, transparent 0% 50%) 50% / 16px 16px; }
+    figcaption { margin-top: 8px; font-size: 0.85em; }
+    figcaption code { word-break: break-all; }
+    form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 14px; }
+    #params { width: min(520px, 100%); }
+    #out { display: block; max-width: 100%; max-height: 70vh; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Plain <code>&lt;img&gt;</code> tags</h1>
+    <p>
+      Every image below is an ordinary <code>&lt;img src="{service}/{region}/{size}/{rotation}/{quality}.{format}"&gt;</code>,
+      written out in this page's HTML (view the source). The image service is a static
+      level 0 one: it publishes three preview sizes and a TIFF, nothing else. The Service Worker
+      answers every other request by rendering it in WebAssembly from byte ranges of the TIFF.
+    </p>
+    <p class="muted">Image service: <code>https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903</code> (3000 × 2030, NARA via Wikimedia Commons, public domain).</p>
+
+    <div class="grid">
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/0/default.jpg" alt="Full image, best fit in 400 × 400" loading="lazy">
+        <figcaption>Full image, best fit in 400 × 400<br><code>full/!400,400/0/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/0/gray.jpg" alt="Gray" loading="lazy">
+        <figcaption>Gray<br><code>full/!400,400/0/gray.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/0/bitonal.png" alt="Bitonal" loading="lazy">
+        <figcaption>Bitonal<br><code>full/!400,400/0/bitonal.png</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/90/default.jpg" alt="Rotated 90°" loading="lazy">
+        <figcaption>Rotated 90°<br><code>full/!400,400/90/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/180/default.jpg" alt="Rotated 180°" loading="lazy">
+        <figcaption>Rotated 180°<br><code>full/!400,400/180/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/!0/default.jpg" alt="Mirrored" loading="lazy">
+        <figcaption>Mirrored<br><code>full/!400,400/!0/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!360,360/22.5/default.png" alt="Rotated 22.5° (PNG keeps the corners transparent)" loading="lazy">
+        <figcaption>Rotated 22.5° (PNG keeps the corners transparent)<br><code>full/!360,360/22.5/default.png</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/1900,0,1100,800/!400,400/0/default.jpg" alt="A section in pixels: the crane (x 1900, y 0, 1100 × 800)" loading="lazy">
+        <figcaption>A section in pixels: the crane (x 1900, y 0, 1100 × 800)<br><code>1900,0,1100,800/!400,400/0/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/pct:0,55,50,45/!400,400/0/default.jpg" alt="A section in percent: bottom-left containers" loading="lazy">
+        <figcaption>A section in percent: bottom-left containers<br><code>pct:0,55,50,45/!400,400/0/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/square/300,/0/default.jpg" alt="Square region, 300 px wide" loading="lazy">
+        <figcaption>Square region, 300 px wide<br><code>square/300,/0/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/2370,470,400,200/^600,/0/default.jpg" alt="The sign on the crane: a 400 × 200 px section, upscaled to 600 px wide (needs ^)" loading="lazy">
+        <figcaption>The sign on the crane: a 400 × 200 px section, upscaled to 600 px wide (needs ^)<br><code>2370,470,400,200/^600,/0/default.jpg</code></figcaption>
+      </figure>
+      <figure>
+        <img src="https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/full/!400,400/0/default.webp" alt="WebP output" loading="lazy">
+        <figcaption>WebP output<br><code>full/!400,400/0/default.webp</code></figcaption>
+      </figure>
+    </div>
+
+    <h2>Try your own</h2>
+    <form id="try">
+      <label for="params" class="muted">Region / size / rotation / quality.format</label>
+      <input id="params" type="text" value="pct:60,10,30,40/!600,600/0/gray.jpg">
+      <button>Render</button>
+    </form>
+    <p class="muted"><code id="url"></code></p>
+    <img id="out" alt="Your request">
+
+    <h2>On your own page</h2>
+<pre>&lt;script src="/iiif-wasm/register.js" data-reload&gt;&lt;/script&gt;
+&lt;img src="https://example.org/iiif/ledger/full/!800,800/0/gray.jpg"&gt;</pre>
+    <p class="muted">
+      The image service's <code>info.json</code> must list its source file (<a href="../">overview</a>). Without the
+      worker, only the published preview sizes exist, so most of these URLs would 404.
+    </p>
+  </main>
+  <script>
+    Demo.header();
+    // The only script on the page besides the worker: point one <img> at the URL you type.
+    const service = 'https://davidschober.github.io/absolutezero-nara/iiif/images/docks-of-seattle-on-elliott-bay-one-of-america-s-busiest-sea-16610903/';
+    const form = document.getElementById('try');
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const src = service + document.getElementById('params').value.trim().replace(/^\/+/, '');
+      document.getElementById('url').textContent = src;
+      document.getElementById('out').src = src;
+    };
+    form.requestSubmit();
+  </script>
+</body>
+</html>
