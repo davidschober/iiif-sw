@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JPEG 2000 bytes · iiif-sw</title>
+  <link rel="stylesheet" href="common.css">
+  <script src="../register.js" data-reload data-badge></script>
+  <script src="demo.js"></script>
+  <style>
+    table { border-collapse: collapse; width: 100%; font-size: 0.9em; margin: 12px 0; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+    td img { display: block; height: 56px; max-width: 120px; object-fit: contain; background: var(--card); border-radius: 4px; }
+    td code { font-size: 0.85em; word-break: break-all; }
+    .pass { color: #2e7d32; font-weight: 600; }
+    .over { color: #b26a00; font-weight: 600; }
+    .fail { color: #c62828; font-weight: 600; }
+    .scroll { overflow-x: auto; }
+    input#url { width: min(620px, 100%); }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>JPEG 2000: bytes per request</h1>
+    <p>
+      Each row asks the worker for one image from a JP2 on this site, starting from an empty cache. The table shows
+      how many bytes of the JP2 the worker had to fetch, against a budget. The budgets are what
+      <a href="https://github.com/davidschober/iiif-sw/blob/main/docs/jp2-range-requests.md">ranged JPEG 2000</a>
+      should achieve. Today the worker downloads a JP2 whole, so rows go over budget. Once ranges land, this page
+      becomes their live check.
+    </p>
+    <div class="toolbar" style="padding-left:0;border:0">
+      <label for="fixture">File</label>
+      <select id="fixture">
+        <option value="docks-tlm.jp2">docks-tlm.jp2: OpenJPEG, tile-parts by resolution, TLM index</option>
+        <option value="docks-vips.jp2">docks-vips.jp2: libvips, one tile-part per tile, no index</option>
+        <option value="custom">Another JP2 URL…</option>
+      </select>
+      <button type="button" id="run">Run</button>
+      <span class="muted" id="status"></span>
+    </div>
+    <div class="toolbar" style="padding-left:0;border:0" id="custom" hidden>
+      <label for="url">JP2 URL</label>
+      <input id="url" type="text" placeholder="https://example.org/images/item.jp2">
+      <span class="muted">Needs CORS and HTTP Range. Pixel regions below assume at least 2048×1536.</span>
+    </div>
+    <p class="muted" id="file"></p>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>Request</th><th></th><th class="n">Fetched</th><th class="n">of file</th><th class="n">Budget</th>
+            <th class="n">Ranges</th><th class="n">ms</th><th>Result</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="muted">
+      <strong>Fetched</strong> is the worker's own count of source bytes (<code>IIIFWasm.stats().stats.sourceBytes</code>),
+      so it includes the first block the worker reads to identify the file. <strong>Ranges</strong> is the number of
+      HTTP Range requests. Fixtures come from <code>scripts/make-jp2-fixtures.sh</code>, using the public-domain NARA
+      photo <em>Docks of Seattle</em> (3000×2030, 512×512 tiles).
+    </p>
+  </main>
+  <script>
+    Demo.header();
+    // Budgets as a share of the file, from the decoder spike in docs/jp2-range-requests.md.
+    const CASES = [
+      { label: 'Thumbnail', params: 'full/188,/0/default.jpg', budget: 0.10 },
+      { label: 'One tile, full resolution', params: '1024,512,512,512/max/0/default.jpg', budget: 0.10 },
+      { label: '2×2 tiles, full resolution', params: '1024,512,1024,1024/max/0/default.jpg', budget: 0.25 },
+      { label: 'Quarter-size overview', params: 'full/750,/0/default.jpg', budget: 0.50 },
+      { label: 'Whole image (control)', params: 'full/max/0/default.jpg', budget: null },
+    ];
+    const prefix = new URL('../jp2-iiif/', location.href).href;
+    const fixtures = new URL('fixtures/', location.href).href;
+    const qs = new URLSearchParams(location.search);
+    const $ = (id) => document.getElementById(id);
+    const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(2)} MB` : `${Math.round(n / 1024)} KB`);
+
+    if (qs.get('url')) { $('fixture').value = 'custom'; $('url').value = qs.get('url'); }
+    else if (qs.get('file')) $('fixture').value = qs.get('file');
+    const showCustom = () => { $('custom').hidden = $('fixture').value !== 'custom'; };
+    $('fixture').onchange = showCustom;
+    showCustom();
+
+    function target() {
+      if ($('fixture').value !== 'custom') return { dir: fixtures, id: $('fixture').value };
+      const u = new URL($('url').value.trim());
+      const cut = u.pathname.lastIndexOf('/') + 1;
+      return { dir: u.origin + u.pathname.slice(0, cut), id: u.pathname.slice(cut) + u.search };
+    }
+
+    async function fileSize(url) {
+      const r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+      return Number(r.headers.get('content-length')) || 0;
+    }
+
+    async function run() {
+      const rows = $('rows');
+      rows.textContent = '';
+      let t;
+      try { t = target(); } catch (_) { $('status').textContent = 'Enter a full URL.'; return; }
+      const p = new URLSearchParams();
+      if ($('fixture').value === 'custom') p.set('url', $('url').value.trim()); else p.set('file', t.id);
+      history.replaceState(null, '', `?${p}`);
+
+      const ready = await IIIFWasm.ready;
+      if (!ready.active) { $('status').textContent = `Service Worker inactive (${ready.reason}).`; return; }
+      await IIIFWasm.configure([{ prefix, source: `${t.dir}{id}`, static: true }]);
+      const size = await fileSize(t.dir + t.id).catch(() => 0);
+      const info = await IIIFWasm.stats();
+      $('file').innerHTML = `<code>${t.dir + t.id}</code>: ${size ? kb(size) : 'size unknown'}, client ${info.version}.`;
+      $('run').disabled = true;
+
+      for (const c of CASES) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${c.label}<br><code>${c.params}</code></td><td></td><td class="n">…</td><td class="n"></td>` +
+          `<td class="n">${c.budget == null ? '–' : Math.round(c.budget * 100) + '%'}</td><td class="n"></td><td class="n"></td><td></td>`;
+        rows.append(tr);
+        const cell = tr.children;
+        $('status').textContent = `Running: ${c.label}`;
+
+        await IIIFWasm.clearCache(); // cold cache and zeroed counters for every row
+        const url = `${prefix}${encodeURIComponent(t.id)}/${c.params}`;
+        const t0 = performance.now();
+        let res, blob;
+        try {
+          res = await fetch(url, { cache: 'no-store' });
+          blob = await res.blob();
+        } catch (e) {
+          cell[7].innerHTML = `<span class="fail">error</span> ${e}`;
+          continue;
+        }
+        const ms = performance.now() - t0;
+        const s = (await IIIFWasm.stats()).stats;
+        const rendered = res.ok && s.wasm >= 1;
+        if (rendered) {
+          const img = new Image();
+          img.alt = c.label;
+          img.src = URL.createObjectURL(blob);
+          cell[1].append(img);
+        }
+        const share = size ? s.sourceBytes / size : NaN;
+        cell[2].textContent = kb(s.sourceBytes);
+        cell[3].textContent = size ? `${(share * 100).toFixed(1)}%` : '?';
+        cell[5].textContent = s.rangeRequests;
+        cell[6].textContent = Math.round(ms);
+        if (!rendered) {
+          const why = (await IIIFWasm.stats()).recentFallbacks?.slice(-1)[0]?.reason || `HTTP ${res.status}`;
+          cell[7].innerHTML = `<span class="fail">not rendered</span> <span class="muted">${why}</span>`;
+        } else if (!size || c.budget == null) cell[7].textContent = 'rendered';
+        else cell[7].innerHTML = share <= c.budget
+          ? '<span class="pass">within budget</span>'
+          : '<span class="over">over budget</span>';
+      }
+      await IIIFWasm.clearCache();
+      $('status').textContent = '';
+      $('run').disabled = false;
+    }
+
+    $('run').onclick = run;
+    IIIFWasm.ready.then((r) => (r.active ? run() : ($('status').textContent = `Service Worker inactive (${r.reason}).`)));
+  </script>
+</body>
+</html>

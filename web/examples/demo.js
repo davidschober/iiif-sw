@@ -13,6 +13,7 @@
     ['examples/uv.html', 'Universal Viewer'],
     ['https://davidschober.github.io/canopy-nara/', 'Canopy ↗'],
     ['examples/static.html', 'No IIIF server'],
+    ['examples/jp2.html', 'JPEG 2000'],
   ];
 
   function header() {
