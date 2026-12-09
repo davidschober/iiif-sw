@@ -6,7 +6,8 @@ rendered **in the browser** by a Rust → WebAssembly build of the IIIF image pi
 byte ranges straight from the source file.
 
 **Demos:** https://davidschober.github.io/iiif-sw/ (plain [`<img>` tags](https://davidschober.github.io/iiif-sw/examples/img.html), Mirador, Clover, Universal Viewer, a
-[Canopy site](https://davidschober.github.io/canopy-nara/), and a page with no IIIF server at all).
+[Canopy site](https://davidschober.github.io/canopy-nara/), a page with no IIIF server at all, and a
+[JPEG 2000 bytes-per-request check](https://davidschober.github.io/iiif-sw/examples/jp2.html)).
 
 ## In short
 
