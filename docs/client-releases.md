@@ -1,7 +1,8 @@
 # Browser client: releases and the sites that use it
 
 The browser client (`web/sw.js`, `web/register.js`, and the WASM bundle built
-from `crates/iiif-wasm`) is released from this repo. Other sites pin a release
+from `crates/iiif-wasm`) is released from this repo,
+[davidschober/iiif-sw](https://github.com/davidschober/iiif-sw). Other sites pin a release
 and download it at build time, so they never need a Rust toolchain.
 
 ## Where it's used
@@ -10,6 +11,12 @@ and download it at build time, so they never need a Rust toolchain.
 | --- | --- | --- | --- |
 | https://davidschober.github.io/absolutezero/ | [davidschober/absolutezero](https://github.com/davidschober/absolutezero) | `tiles: browser`: one pyramidal TIFF + previews per image; demos at `/demo/` (Mirador, Clover, UV, `<img>`) | `DEFAULT_PIN` in `src/iiif_pages/client.py` (or `iiif_wasm:` in `config.yml`) |
 | https://davidschober.github.io/canopy-absolute-zero/ | [davidschober/canopy-absolute-zero](https://github.com/davidschober/canopy-absolute-zero) | Canopy site over the absolutezero collection; only change is the WASM shim | `iiifWasm` in `package.json` |
+| https://davidschober.github.io/absolutezero-nara/ | [davidschober/absolutezero-nara](https://github.com/davidschober/absolutezero-nara) | Test collection: 15 NARA TIFFs from Wikimedia Commons | `iiif_wasm:` in `config.yml` |
+| https://davidschober.github.io/canopy-nara/ | [davidschober/canopy-nara](https://github.com/davidschober/canopy-nara) | Test Canopy site over absolutezero-nara | `iiifWasm` in `package.json` |
+| https://davidschober.github.io/iiif-sw/ | this repo | Server-free demo (`web/examples/`), built from `main` | none: always `main` |
+| [rust-iiif](https://github.com/davidschober/rust-iiif) server | | Serves the client at `/iiif-wasm/` for its examples | `CLIENT_PIN` in `scripts/fetch-client.sh` |
+
+Test new releases on the two `-nara` sites first.
 
 How they connect: absolutezero publishes static level 0 `info.json` files that
 advertise each image's TIFF as a source image service
@@ -18,31 +25,43 @@ own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
 
-Current release: **client-v0.2.0**, sha256
-`07073e1b2ef132abad502e09fed75b0320d2a60f34422f3643544fd63c455701`.
-Rolling back from it means re-pinning 0.1.1
-(`de1722159f10d7dc93e3c5c48d4dacce82a313a16e435accf5fefc288d49993b`) together
-with reverting absolutezero#3; see below.
+Current release: **v0.2.1** (CURRENT_SHA).
+
+| Version | Released from | Tarball |
+| --- | --- | --- |
+| 0.2.1+ | this repo, tag `vX.Y.Z` | `iiif-sw-X.Y.Z.tar.gz` |
+| 0.1.0 – 0.2.0 | [rust-iiif](https://github.com/davidschober/rust-iiif/releases), tag `client-vX.Y.Z` | `iiif-wasm-client-X.Y.Z.tar.gz` |
+
+Older releases stay where they are, so any pin still resolves. 0.2.1 is 0.2.0
+rebuilt from this repo (no behaviour change). 0.2.0's sha256 is
+`07073e1b2ef132abad502e09fed75b0320d2a60f34422f3643544fd63c455701`; 0.1.1's is
+`de1722159f10d7dc93e3c5c48d4dacce82a313a16e435accf5fefc288d49993b` (0.1.x reads
+`seeAlso`, so going back that far also means reverting absolutezero#3).
+
+Both tarballs unpack to a single `iiif-wasm/` directory, the name sites install
+the client under; it is kept for compatibility.
 
 ## Shipping a new version
 
-1. Merge the client changes to `main` here.
-2. Tag and push. `.github/workflows/client-release.yml` builds the client and
-   publishes `iiif-wasm-client-X.Y.Z.tar.gz` plus its `.sha256` as a GitHub Release:
+1. Bump `version` in `crates/iiif-core/Cargo.toml` and `crates/iiif-wasm/Cargo.toml`
+   and merge to `main` (the release workflow refuses a tag that doesn't match).
+2. Tag and push. `.github/workflows/release.yml` tests, builds and publishes
+   `iiif-sw-X.Y.Z.tar.gz` plus its `.sha256` as a GitHub Release:
    ```bash
-   git tag -a client-vX.Y.Z -m "Browser client X.Y.Z" && git push origin client-vX.Y.Z
+   git tag -a vX.Y.Z -m "iiif-sw X.Y.Z" && git push origin vX.Y.Z
    ```
-3. Copy the sha256 from the release notes into both pins (table above) and update
-   the version.
-4. absolutezero: push and open a PR; CI downloads and verifies the client. Merging
-   deploys it. Canopy: push to `main`, which deploys it.
+3. Copy version, sha256 and url from the release notes into the pins (table above),
+   the `-nara` test sites first.
+4. absolutezero: open a PR; CI downloads and verifies the client. Merging
+   deploys it. Canopy: PR or push to `main`, which deploys it.
+5. rust-iiif: if the change touches `iiif-core`, bump its git `tag` in `Cargo.toml`.
 
 A wrong sha256 fails the build on purpose; neither site runs an unverified client.
 
 ## Rolling back
 
 Releases are never deleted or re-tagged: rolling back means pinning an older
-one. A client only renders data in the format it reads (0.1.x: `seeAlso`;
+one (with its `url`, if it was released from rust-iiif). A client only renders data in the format it reads (0.1.x: `seeAlso`;
 0.2+: the source image service, [source-service.md](source-service.md)). A
 mismatch never breaks a page, it just means previews only (no deep zoom) for
 the images involved, so roll a site's client and data back **together**.
@@ -77,13 +96,13 @@ Pages then use the published previews only, like any viewer without the worker.
 
 ```bash
 # here: build + package into dist/
-scripts/package-client.sh 0.1.0-dev
+scripts/package-client.sh 0.2.1-dev
 
 # absolutezero: build and serve with it (serve honours Range requests, like Pages)
-IIIF_WASM_CLIENT=~/rust-iiif/dist/iiif-wasm-client-0.1.0-dev.tar.gz uv run iiif-build serve
+IIIF_WASM_CLIENT=~/Development/iiif-sw/dist/iiif-sw-0.2.1-dev.tar.gz uv run iiif-build serve
 
 # Canopy
-IIIF_WASM_CLIENT=~/rust-iiif/dist/iiif-wasm-client-0.1.0-dev.tar.gz npm run dev
+IIIF_WASM_CLIENT=~/Development/iiif-sw/dist/iiif-sw-0.2.1-dev.tar.gz npm run dev
 ```
 
 ## Checking it works
@@ -116,8 +135,6 @@ Gotchas:
 ## Open follow-ups
 
 - Ranged JPEG 2000 streaming: [jp2-range-requests.md](jp2-range-requests.md)
-- Moving the client into its own repo/npm package: [client-package-split.md](client-package-split.md)
-- Server hardening: request size limits (`maxWidth`/`maxArea`), rate limiting, and
-  optionally restricting `/source`
+- Publishing to npm (`@absolutezero/iiif-sw`): [client-package-split.md](client-package-split.md)
 - Optional: detect source formats from file bytes instead of extensions; `rendering`
   (download) links in manifests

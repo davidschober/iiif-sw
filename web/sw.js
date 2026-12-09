@@ -55,6 +55,7 @@ importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
 // Release version, stamped by scripts/package-client.sh (reported by IIIFWasm.stats()).
 const CLIENT_VERSION = 'dev';
 // Profile URIs that identify a source image service (docs/source-service.md).
+// The URI is the spec's original (rust-iiif) address, kept as a stable identifier.
 const SOURCE_PROFILES = ['https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md'];
 
 const VERSION = 'v1';

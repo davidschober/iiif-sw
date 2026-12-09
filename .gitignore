@@ -1,0 +1,6 @@
+/target
+# Built by scripts/build-wasm.sh
+/web/pkg
+/dist
+/_site
+.DS_Store

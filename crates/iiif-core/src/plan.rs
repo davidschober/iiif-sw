@@ -1,6 +1,6 @@
 //! Turns a parsed [`ImageRequest`] plus the source dimensions into concrete pixel
-//! operations. Both the libvips server and the WASM client execute the same plan,
-//! so a tile rendered in the browser matches one rendered on the server.
+//! operations. A server (e.g. rust-iiif with libvips) and the WASM client execute the
+//! same plan, so a tile rendered in the browser matches one rendered on the server.
 
 use crate::types::*;
 

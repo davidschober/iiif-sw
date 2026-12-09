@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # Package the browser client (Service Worker + register.js + WASM bundle) as a
-# versioned tarball for sites that embed it, e.g. absolutezero (IIIF Pages).
+# versioned tarball for sites that embed it, e.g. absolutezero and Canopy.
 #
-#   scripts/package-client.sh 0.1.0          # builds web/pkg first
-#   SKIP_BUILD=1 scripts/package-client.sh 0.1.0
+#   scripts/package-client.sh 0.2.1          # builds web/pkg first
+#   SKIP_BUILD=1 scripts/package-client.sh 0.2.1
 #
-# Output: dist/iiif-wasm-client-<version>.tar.gz and a matching .sha256.
-# The tarball contains a single top-level directory, iiif-wasm/:
+# Output: dist/iiif-sw-<version>.tar.gz and a matching .sha256.
+# The tarball contains a single top-level directory, iiif-wasm/ (the directory
+# name sites install it under, so it is kept for compatibility):
 #   sw.js  register.js  pkg/iiif_wasm.js  pkg/iiif_wasm_bg.wasm  VERSION
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION=${1:?usage: package-client.sh <version>}
-VERSION=${VERSION#client-v}
+VERSION=${VERSION#v}
 
 [ -n "${SKIP_BUILD:-}" ] || ./scripts/build-wasm.sh
 
@@ -26,7 +27,7 @@ echo "$VERSION" > "$STAGE/iiif-wasm/VERSION"
 grep -q "^const CLIENT_VERSION = 'dev';$" "$STAGE/iiif-wasm/sw.js" || { echo "sw.js: CLIENT_VERSION placeholder not found" >&2; exit 1; }
 sed "s/^const CLIENT_VERSION = 'dev';$/const CLIENT_VERSION = '$VERSION';/" "$STAGE/iiif-wasm/sw.js" > "$STAGE/sw.js" && mv "$STAGE/sw.js" "$STAGE/iiif-wasm/sw.js"
 
-OUT="dist/iiif-wasm-client-$VERSION.tar.gz"
+OUT="dist/iiif-sw-$VERSION.tar.gz"
 # Deterministic archive metadata (order, owner, mtime) so identical inputs give identical tarballs.
 if tar --version 2>/dev/null | grep -q GNU; then
   TAR_FLAGS=(--format=ustar --owner=0 --group=0 --numeric-owner --sort=name)

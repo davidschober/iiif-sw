@@ -2,10 +2,10 @@
 //!
 //! Compiled to WebAssembly and driven by `web/sw.js`. The Service Worker
 //! intercepts IIIF image requests, feeds this module the raw source bytes it got
-//! from the server (`/source/{id}`, with HTTP Range requests for TIFFs), and
+//! from wherever the source file lives (HTTP Range requests for TIFFs), and
 //! returns the encoded tile as a synthesized response.
 //!
-//! The same `iiif-core` crate that the server uses parses the URL and computes
+//! The same `iiif-core` crate that servers can use parses the URL and computes
 //! the region/size plan, so client and server output agree.
 
 pub mod error;

@@ -1,4 +1,4 @@
-//! Shared IIIF Image API v3 logic used by both the Axum server (`rust-iiif`)
+//! Shared IIIF Image API v3 logic used by both a server (e.g. `rust-iiif`)
 //! and the browser-side WASM renderer (`iiif-wasm`).
 
 pub mod info;

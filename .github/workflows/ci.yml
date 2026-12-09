@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Install wasm-bindgen (must match crates/iiif-wasm/Cargo.toml)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - name: Test
+        run: cargo test --workspace
+      - name: Build and package
+        run: ./scripts/package-client.sh 0.0.0-ci
+      - name: WASM size budget (3 MB)
+        run: |
+          SIZE=$(stat -c %s web/pkg/iiif_wasm_bg.wasm)
+          echo "iiif_wasm_bg.wasm: $SIZE bytes"
+          [ "$SIZE" -le 3145728 ] || { echo "WASM bundle is over the 3 MB budget" >&2; exit 1; }

@@ -1,0 +1,6 @@
+[workspace]
+members = ["crates/iiif-core", "crates/iiif-wasm"]
+resolver = "3"
+
+[profile.release.package.iiif-wasm]
+opt-level = 3

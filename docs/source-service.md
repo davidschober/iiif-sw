@@ -4,6 +4,11 @@ An IIIF Image API `info.json` can advertise the file its pixels come from, so a
 client (the iiif-wasm Service Worker) can render tiles itself. It is a non-IIIF
 entry in the image service's `service` list:
 
+> The profile URI, `https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md`,
+> is where this spec was first published. It is kept as the identifier so existing data
+> keeps working; this copy, in [iiif-sw](https://github.com/davidschober/iiif-sw), is the
+> maintained one.
+
 ```json
 {
   "@context": "http://iiif.io/api/image/3/context.json",

@@ -1,0 +1,52 @@
+name: Release
+
+# Push a tag like `v0.2.1` to publish dist/iiif-sw-0.2.1.tar.gz (Service Worker,
+# register.js, WASM bundle) and its SHA-256 as a GitHub Release.
+# Sites pin the version, sha256 and url and fetch the tarball at build time.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Install wasm-bindgen (must match crates/iiif-wasm/Cargo.toml)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - name: Check the tag matches the crate versions
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          for c in crates/iiif-core crates/iiif-wasm; do
+            grep -q "^version = \"$VERSION\"$" "$c/Cargo.toml" || { echo "$c/Cargo.toml is not version $VERSION" >&2; exit 1; }
+          done
+      - name: Test
+        run: cargo test --workspace
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TAR_MTIME_FLAG="--mtime=@0" ./scripts/package-client.sh "$VERSION"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA=$(cut -d' ' -f1 "dist/iiif-sw-$VERSION.tar.gz.sha256")
+          gh release create "$GITHUB_REF_NAME" dist/iiif-sw-$VERSION.tar.gz* \
+            --title "iiif-sw $VERSION" \
+            --notes "Service Worker + register.js + WASM bundle for client-side IIIF rendering.
+
+          Pin it in a site build:
+
+          \`\`\`
+          version: $VERSION
+          sha256: $SHA
+          url: https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME/iiif-sw-$VERSION.tar.gz
+          \`\`\`"

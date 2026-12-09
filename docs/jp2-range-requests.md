@@ -47,7 +47,7 @@ in the first ~48 KB:
 5. **Fallbacks**: no TLM → walk the SOT chain with range reads (one round trip per hop) or whole file;
    tile-parts not split by resolution → fetch whole tiles; single-tile LRCP files (e.g. OpenJPEG output
    like `images/sample.jp2`) → whole file as today.
-6. **Fixtures**: extend `scripts/make-sample-images.py` to write a tiled, TLM-indexed, RPCL JP2 with
+6. **Fixtures**: extend rust-iiif's `scripts/make-sample-images.py` (or add a fixture script here) to write a tiled, TLM-indexed, RPCL JP2 with
    resolution tile-parts (imagecodecs/OpenJPEG options, or Kakadu `kdu_compress` if available).
 
 ## Risks / open questions

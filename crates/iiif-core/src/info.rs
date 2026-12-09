@@ -16,7 +16,9 @@ pub struct SizeEntry {
     pub height: u32,
 }
 
-/// Profile URI of the source image service (docs/source-service.md).
+/// Profile URI of the source image service (docs/source-service.md). It is an
+/// identifier, not a location: it keeps the URI the spec was first published
+/// under (in rust-iiif) so data and clients stay compatible.
 pub const SOURCE_SERVICE_PROFILE: &str = "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md";
 
 /// A source image service (`ImageSource1`, docs/source-service.md): the file
