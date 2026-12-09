@@ -25,11 +25,13 @@ own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
 
-Current release: **v0.2.2**, sha256
-`c3764c54454ec385a256e5749b7e3cb29dcbab1c0bb4600f23f6bf4c740693f5`.
-Rolling back from it means pinning 0.2.1
-(`8b6b354662334a664e1463b40cbfba3eb983bd7e485cc870468652b19ff89ec5`, url
-`https://github.com/davidschober/iiif-sw/releases/download/v0.2.1/iiif-sw-0.2.1.tar.gz`).
+Current release: **v0.2.3**, sha256
+`16d3f08ad220f5c336c8e25488fa285570fc04c1ad2df3d73ec3f87c2213a4f4`.
+Rolling back from it means pinning 0.2.2
+(`c3764c54454ec385a256e5749b7e3cb29dcbab1c0bb4600f23f6bf4c740693f5`, url
+`https://github.com/davidschober/iiif-sw/releases/download/v0.2.2/iiif-sw-0.2.2.tar.gz`)
+**together with** the data: 0.2.2 doesn't know the new profile URI that publishers emit
+from 0.2.3 on ([source-service.md](source-service.md#compatibility)).
 
 | Version | Released from | Tarball |
 | --- | --- | --- |
@@ -39,7 +41,7 @@ Rolling back from it means pinning 0.2.1
 Older releases stay where they are, so any pin still resolves. 0.2.1 is 0.2.0
 rebuilt from this repo (no behaviour change); 0.2.2 makes the upgraded
 `info.json` sizes match the tile scale factors (portrait images showed as a strip in
-Mirador and UV). 0.2.0's sha256 is
+Mirador and UV). 0.2.3 moves the profile URI to this repo and still accepts the old one. 0.2.0's sha256 is
 `07073e1b2ef132abad502e09fed75b0320d2a60f34422f3643544fd63c455701`; 0.1.1's is
 `de1722159f10d7dc93e3c5c48d4dacce82a313a16e435accf5fefc288d49993b` (0.1.x reads
 `seeAlso`, so going back that far also means reverting absolutezero#3).
