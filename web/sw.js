@@ -448,7 +448,15 @@ async function upgradeInfo(info, resolved) {
     scaleFactors.push(scaleFactors.at(-1) * 2);
   }
   const v3 = !info['@id'];
-  const out = { ...info, tiles: [{ width: tile, height: tile, scaleFactors }] };
+  // Replace the published preview sizes with one size per scale factor. Viewers
+  // (OpenSeadragon) read `sizes` as the exact level sizes when the counts line up,
+  // so previews that don't match the scale factors would distort every tile.
+  const sizes = scaleFactors
+    .slice(1)
+    .reverse()
+    .map((sf) => ({ ...(v3 ? { type: 'Size' } : {}), width: Math.ceil(info.width / sf), height: Math.ceil(info.height / sf) }));
+  const out = { ...info, tiles: [{ width: tile, height: tile, scaleFactors }], sizes };
+  if (!sizes.length) delete out.sizes;
   if (v3) {
     out.profile = 'level2';
     out.extraFeatures = [...new Set([...(info.extraFeatures || []), ...LEVEL2_FEATURES])];

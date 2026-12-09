@@ -1,6 +1,6 @@
 [package]
 name = "iiif-core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Shared IIIF Image API v3 parsing and request planning (used by the server and the WASM client)"
 

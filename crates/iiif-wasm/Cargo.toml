@@ -1,6 +1,6 @@
 [package]
 name = "iiif-wasm"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Client-side IIIF Image API renderer compiled to WebAssembly (runs inside a Service Worker)"
 
