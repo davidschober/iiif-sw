@@ -61,7 +61,7 @@ pub struct TiffSource {
 fn map_err(store: &SharedStore, e: TiffError) -> Error {
     let need = matches!(&e, TiffError::IoError(io) if io.to_string() == NEED_DATA);
     if need || store.borrow().has_missing() {
-        return Error::NeedData(store.borrow_mut().take_missing());
+        return store.borrow_mut().take_need();
     }
     match e {
         TiffError::UnsupportedError(u) => Error::Fallback(format!("TIFF: {u}")),
@@ -243,7 +243,7 @@ impl TiffSource {
                 }
             }
             if store.has_missing() {
-                return Err(Error::NeedData(store.take_missing()));
+                return Err(store.take_need());
             }
         }
 

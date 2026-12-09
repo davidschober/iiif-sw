@@ -28,8 +28,8 @@
       Each row asks the worker for one image from a JP2 on this site, starting from an empty cache. The table shows
       how many bytes of the JP2 the worker had to fetch, against a budget. The budgets are what
       <a href="https://github.com/davidschober/iiif-sw/blob/main/docs/jp2-range-requests.md">ranged JPEG 2000</a>
-      should achieve. Today the worker downloads a JP2 whole, so rows go over budget. Once ranges land, this page
-      becomes their live check.
+      should achieve. A JP2 with a TLM index (the first file) is read in ranges: only the tile-parts a request needs.
+      One without (the second) is downloaded whole, exactly once, then decoded tile by tile.
     </p>
     <div class="toolbar" style="padding-left:0;border:0">
       <label for="fixture">File</label>
