@@ -14,7 +14,7 @@ pub mod source;
 pub mod store;
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use iiif_core::{IiifPath, ImageInfo, Limits, parse_path, plan};
@@ -47,7 +47,7 @@ pub fn can_decode(kind: &str) -> bool {
 /// Whether a format supports incremental loading via HTTP Range requests.
 #[wasm_bindgen(js_name = supportsRanges)]
 pub fn supports_ranges(kind: &str) -> bool {
-    kind == "tiff"
+    kind == "tiff" || (kind == "jp2" && cfg!(feature = "jp2"))
 }
 
 /// Size in bytes of the blocks requested via `Outcome.blocks`.
@@ -60,7 +60,10 @@ pub fn block_size() -> u32 {
 ///
 /// `status` is one of:
 /// - `"ok"`: `takeBytes()` holds the encoded image, `contentType` its MIME type
-/// - `"need"`: fetch the byte blocks listed in `blocks`, `addBlocks()`, retry
+/// - `"need"`: fetch the byte blocks listed in `blocks` (`addBlocks()`) and the
+///   byte ranges listed in `ranges` (`addRange()`), then retry
+/// - `"whole"`: this ranged source must be downloaded whole and reopened with
+///   `fromBytes()` (a JPEG 2000 without a tile-part index)
 /// - `"fallback"`: valid request this module won't handle, ask the server
 /// - `"bad_request"`: invalid IIIF parameters (HTTP 400)
 /// - `"error"`: decoding failed
@@ -69,6 +72,7 @@ pub struct Outcome {
     status: String,
     message: String,
     blocks: Vec<u32>,
+    ranges: Vec<f64>,
     bytes: Vec<u8>,
     content_type: String,
     width: u32,
@@ -88,6 +92,11 @@ impl Outcome {
     #[wasm_bindgen(getter)]
     pub fn blocks(&self) -> Vec<u32> {
         self.blocks.clone()
+    }
+    /// Byte ranges as a flat list `[start, end, start, end, ...]` (end exclusive).
+    #[wasm_bindgen(getter)]
+    pub fn ranges(&self) -> Vec<f64> {
+        self.ranges.clone()
     }
     #[wasm_bindgen(getter, js_name = contentType)]
     pub fn content_type(&self) -> String {
@@ -114,6 +123,7 @@ impl Outcome {
             status: "ok".into(),
             message: String::new(),
             blocks: vec![],
+            ranges: vec![],
             bytes,
             content_type: content_type.into(),
             width,
@@ -126,11 +136,14 @@ impl Outcome {
     }
 
     fn from_error(e: Error) -> Self {
+        let mut ranges = vec![];
         let (status, blocks, message) = match e {
-            Error::NeedData(b) => {
-                let m = format!("need {} block(s)", b.len());
-                ("need", b.iter().map(|&b| b as u32).collect(), m)
+            Error::NeedData { blocks, ranges: r } => {
+                let m = format!("need {} block(s), {} range(s)", blocks.len(), r.len());
+                ranges = r.iter().flat_map(|&(a, b)| [a as f64, b as f64]).collect();
+                ("need", blocks.iter().map(|&b| b as u32).collect(), m)
             }
+            Error::Whole(m) => ("whole", vec![], m),
             Error::Fallback(m) => ("fallback", vec![], m),
             Error::BadRequest(m) => ("bad_request", vec![], m),
             Error::Decode(m) => ("error", vec![], m),
@@ -139,6 +152,7 @@ impl Outcome {
             status: status.into(),
             message,
             blocks,
+            ranges,
             bytes: vec![],
             content_type: String::new(),
             width: 0,
@@ -169,15 +183,12 @@ impl IiifSource {
         Ok(IiifSource { store: None, source: Some(source), max_pixels, bad: HashMap::new() })
     }
 
-    /// Prepare a TIFF of `total_len` bytes that will be filled block by block.
-    /// Call `addBlocks()` with at least block 0, then `open()` until it is "ok".
+    /// Prepare a TIFF or JPEG 2000 of `total_len` bytes that will be filled
+    /// piece by piece. Add the first bytes (`addRange(0, ...)` or `addBlocks(0, ...)`),
+    /// then call `open()` until it is "ok" (or "whole", for a JP2 to download whole).
     #[wasm_bindgen(js_name = ranged)]
     pub fn ranged(total_len: f64, max_pixels: Option<f64>) -> IiifSource {
-        let store = Rc::new(RefCell::new(Store::Sparse {
-            len: total_len as u64,
-            blocks: HashMap::new(),
-            missing: BTreeSet::new(),
-        }));
+        let store = Rc::new(RefCell::new(Store::sparse(total_len as u64)));
         IiifSource {
             store: Some(store),
             source: None,
@@ -191,6 +202,14 @@ impl IiifSource {
     pub fn add_blocks(&mut self, first_block: u32, bytes: &[u8]) {
         if let Some(store) = &self.store {
             store.borrow_mut().insert(first_block as u64, bytes);
+        }
+    }
+
+    /// Add bytes beginning at any byte offset (answers `Outcome.ranges`).
+    #[wasm_bindgen(js_name = addRange)]
+    pub fn add_range(&mut self, start: f64, bytes: &[u8]) {
+        if let Some(store) = &self.store {
+            store.borrow_mut().insert_at(start as u64, bytes);
         }
     }
 
@@ -217,7 +236,7 @@ impl IiifSource {
         let Some(store) = self.store.clone() else {
             return Outcome::from_error(Error::Decode("no data".into()));
         };
-        match Source::from_store(store) {
+        match Source::from_store(store, self.max_pixels) {
             Ok(s) => {
                 self.source = Some(s);
                 Outcome::opened()
@@ -247,7 +266,13 @@ impl IiifSource {
         self.source.as_ref().map(|s| s.kind()).unwrap_or("pending").to_string()
     }
 
-    /// Number of pyramid levels (TIFF) or 1.
+    /// `tiled` (read tile by tile) or `whole` (decoded as one image); `pending` before `open()`.
+    #[wasm_bindgen(getter)]
+    pub fn mode(&self) -> String {
+        self.source.as_ref().map(|s| s.mode()).unwrap_or("pending").to_string()
+    }
+
+    /// Number of pyramid levels (TIFF), resolution levels (tiled JP2), or 1.
     #[wasm_bindgen(getter)]
     pub fn levels(&self) -> u32 {
         self.source.as_ref().map(|s| s.levels() as u32).unwrap_or(0)
@@ -305,8 +330,8 @@ impl IiifSource {
         if p.width as u64 * p.height as u64 > self.max_pixels {
             return Err(Error::Fallback("output exceeds the client pixel budget".into()));
         }
-        let has_alpha = source.has_alpha();
         let region_img = source.render(p.region, p.width, p.height)?;
+        let has_alpha = source.has_alpha(); // after render: a tiled JP2 learns it from its first tile
         let bytes = render::finish(region_img, &p, has_alpha)?;
         let (ow, oh) = if p.is_orthogonal_rotation() && (p.rotation == 90.0 || p.rotation == 270.0) {
             (p.height, p.width)

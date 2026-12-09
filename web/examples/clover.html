@@ -7,23 +7,104 @@
   <link rel="stylesheet" href="common.css">
   <script src="../register.js" data-badge></script>
   <script src="demo.js"></script>
-  <!-- Clover's web-component build (bundles Preact; no React setup needed). -->
-  <script src="https://cdn.jsdelivr.net/npm/@samvera/clover-iiif@3.17.0/dist/web-components/index.umd.js"></script>
+  <!--
+    Clover 4 (@nulib/clover, https://clover.iiif.library.northwestern.edu/). Its web
+    components need no build step and bring their own styles. This classic script
+    loads the component modules beside it on the CDN.
+  -->
+  <script src="https://cdn.jsdelivr.net/npm/@nulib/clover@4.14.2/dist/web-components/index.umd.js"></script>
   <style>
-    #clover { display: block; padding: 0 16px; }
-    clover-viewer { display: block; min-height: 36rem; }
+    main section { margin-top: 28px; }
+    main section:first-of-type { margin-top: 8px; }
+    .demo { border: 1px solid var(--border); border-radius: 8px; background: var(--card); padding: 12px; }
+    .demo pre { margin: 12px 0 0; font-size: 0.8em; }
+    clover-viewer { display: block; --clover-body-height: 34rem; }
+    /* Clover sizes a Body or Canvas from --clover-body-height (60vh by default). */
+    .canvas-host { --clover-body-height: 26rem; }
+    /* A layout of our own: the Body beside the label and metadata, the collection under both. */
+    .composed { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px 18px;
+      --clover-body-height: 26rem; }
+    .composed .side { max-height: 26rem; overflow: auto; font-size: 0.9em; }
+    .composed .strip { grid-column: 1 / -1; --clover-items-height: 9rem; }
+    @media (max-width: 760px) {
+      .composed { grid-template-columns: minmax(0, 1fr); }
+      .composed .side { max-height: none; }
+    }
+    clover-items.grid { --clover-items-size: 9rem; }
   </style>
 </head>
 <body>
   <div id="toolbar"></div>
-  <div id="clover"></div>
+  <main>
+    <section>
+      <h2>Viewer</h2>
+      <p class="muted">
+        <code>&lt;clover-viewer&gt;</code>, Clover's full viewer: title, deep-zoom Body, thumbnails and the information panel.
+      </p>
+      <div class="demo" id="viewer"></div>
+    </section>
+
+    <section>
+      <h2>Canvas: one image service, no manifest</h2>
+      <p class="muted">
+        <code>&lt;clover-canvas tiled&gt;</code> given only an image service's URL. Every tile it asks for is rendered by the
+        worker from the source TIFF.
+      </p>
+      <div class="demo"><div class="canvas-host" id="canvas"></div><pre id="canvas-code"></pre></div>
+    </section>
+
+    <section>
+      <h2>Your own layout</h2>
+      <p class="muted">
+        <code>&lt;clover-root&gt;</code> holds the collection. The <code>&lt;clover-body&gt;</code>, <code>&lt;clover-label&gt;</code>,
+        <code>&lt;clover-metadata&gt;</code> and a slider of <code>&lt;clover-items of="members"&gt;</code> inside it are placed with
+        this page's own CSS grid and share its state: pick a member below and everything follows.
+      </p>
+      <div class="demo" id="composed"></div>
+    </section>
+
+    <section>
+      <h2>Items: the collection as a grid</h2>
+      <p class="muted">
+        <code>&lt;clover-items layout="grid"&gt;</code> on its own, given the collection. Each thumbnail is a IIIF image request,
+        so the worker renders these too.
+      </p>
+      <div class="demo"><clover-items class="grid" id="grid" layout="grid" header="false"></clover-items></div>
+    </section>
+  </main>
   <script>
-    Demo.manifestPage((manifestId) => {
+    Demo.manifestPage(async (manifestId) => {
+      const esc = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
       const viewer = document.createElement('clover-viewer');
-      // The web component JSON-parses `options`, so it must be present.
-      viewer.setAttribute('options', JSON.stringify({ informationPanel: { open: false } }));
       viewer.setAttribute('iiif-content', manifestId);
-      document.getElementById('clover').append(viewer);
+      viewer.setAttribute('panel-open', 'false');
+      document.getElementById('viewer').append(viewer);
+
+      // The first canvas's image service, for the Canvas demo.
+      const manifest = await (await fetch(manifestId)).json();
+      const body = manifest.items?.[0]?.items?.[0]?.items?.[0]?.body;
+      const service = [].concat(body?.service || [])[0];
+      const serviceId = service?.id || service?.['@id'];
+      if (serviceId) {
+        const label = Object.values(manifest.label || {})[0]?.[0] || '';
+        document.getElementById('canvas').innerHTML =
+          `<clover-canvas tiled src="${esc(serviceId)}" label="${esc(label)}" navigator></clover-canvas>`;
+        document.getElementById('canvas-code').textContent =
+          `<clover-canvas tiled src="${serviceId}"></clover-canvas>`;
+      }
+
+      document.getElementById('composed').innerHTML = `
+        <clover-root iiif-content="${esc(Demo.COLLECTION)}" manifest-id="${esc(manifestId)}" class="composed">
+          <clover-body navigator></clover-body>
+          <div class="side">
+            <clover-label of="manifest" as="h3"></clover-label>
+            <clover-metadata of="manifest"></clover-metadata>
+          </div>
+          <clover-items class="strip" of="members" layout="slider" navigation="id"></clover-items>
+        </clover-root>`;
+
+      document.getElementById('grid').setAttribute('iiif-content', Demo.COLLECTION);
     });
   </script>
 </body>
