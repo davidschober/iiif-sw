@@ -175,3 +175,7 @@ cargo run -p iiif-wasm --example render --release -- sample.tif 0,0,1024,1024/51
 - `web/index.html`, `web/examples/`: the demo site (overview, Mirador, Clover, UV, no-server), published to
   GitHub Pages by `.github/workflows/pages.yml`. The viewers load the absolutezero-nara collection.
 - `docs/`: the source image service spec, the release runbook, the npm plan, ranged JPEG 2000.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

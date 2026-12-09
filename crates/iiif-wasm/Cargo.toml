@@ -2,6 +2,8 @@
 name = "iiif-wasm"
 version = "0.2.3"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/davidschober/iiif-sw"
 description = "Client-side IIIF Image API renderer compiled to WebAssembly (runs inside a Service Worker)"
 
 [lib]
