@@ -1,12 +1,14 @@
-pub mod raster;
-pub mod tiff_source;
+#[cfg(feature = "jp2")]
+pub mod j2k;
 #[cfg(feature = "jp2")]
 pub mod jp2;
+pub mod raster;
+pub mod tiff_source;
 
 use std::io::Cursor;
 
-use image::{ImageReader, RgbaImage, imageops};
 use iiif_core::Rect;
+use image::{ImageReader, RgbaImage, imageops};
 
 use crate::error::{Error, Result};
 use crate::store::SharedStore;
@@ -52,7 +54,7 @@ impl Kind {
 
     /// Supports partial (HTTP Range) loading.
     pub fn ranged(&self) -> bool {
-        matches!(self, Kind::Tiff)
+        matches!(self, Kind::Tiff) || (matches!(self, Kind::Jp2) && cfg!(feature = "jp2"))
     }
 }
 
@@ -80,8 +82,13 @@ pub fn sniff(h: &[u8]) -> Kind {
 }
 
 pub enum Source {
-    Raster { raster: Raster, has_alpha: bool },
+    Raster {
+        raster: Raster,
+        has_alpha: bool,
+    },
     Tiff(TiffSource),
+    #[cfg(feature = "jp2")]
+    Jp2Tiled(jp2::Jp2Tiled),
     #[cfg(feature = "jp2")]
     Jp2(jp2::Jp2Source),
 }
@@ -96,9 +103,24 @@ impl Source {
                 Ok(Source::Tiff(TiffSource::open(store)?))
             }
             #[cfg(feature = "jp2")]
-            Kind::Jp2 => Ok(Source::Jp2(jp2::Jp2Source::open(data, max_pixels)?)),
+            Kind::Jp2 => {
+                // Tile by tile when the codestream can be indexed; else the whole image.
+                let store = std::rc::Rc::new(std::cell::RefCell::new(crate::store::Store::Full(data)));
+                match jp2::Jp2Tiled::open(store.clone(), max_pixels) {
+                    Ok(t) => Ok(Source::Jp2Tiled(t)),
+                    Err(_) => {
+                        let data = match std::rc::Rc::try_unwrap(store).map(|c| c.into_inner()) {
+                            Ok(crate::store::Store::Full(d)) => d,
+                            _ => return Err(Error::Decode("JPEG2000: store".into())),
+                        };
+                        Ok(Source::Jp2(jp2::Jp2Source::open(data, max_pixels)?))
+                    }
+                }
+            }
             k if k.decodable() => {
-                let reader = ImageReader::new(Cursor::new(&data)).with_guessed_format().map_err(|e| Error::Decode(e.to_string()))?;
+                let reader = ImageReader::new(Cursor::new(&data))
+                    .with_guessed_format()
+                    .map_err(|e| Error::Decode(e.to_string()))?;
                 let (w, h) = reader.into_dimensions()?;
                 if w as u64 * h as u64 > max_pixels {
                     return Err(Error::Fallback(format!("{w}x{h} exceeds the client pixel budget")));
@@ -111,15 +133,30 @@ impl Source {
         }
     }
 
-    /// Open a TIFF whose bytes arrive incrementally.
-    pub fn from_store(store: SharedStore) -> Result<Self> {
-        Ok(Source::Tiff(TiffSource::open(store)?))
+    /// Open a TIFF or JPEG 2000 whose bytes arrive incrementally. A JP2 that
+    /// can't be read in ranges returns `Error::Whole`.
+    pub fn from_store(store: SharedStore, _max_pixels: u64) -> Result<Self> {
+        let head = store.borrow_mut().read_bytes(0, 12);
+        let Some(head) = head else {
+            return Err(store.borrow_mut().take_need());
+        };
+        match sniff(&head) {
+            #[cfg(feature = "jp2")]
+            Kind::Jp2 => match jp2::Jp2Tiled::open(store, _max_pixels) {
+                Ok(t) => Ok(Source::Jp2Tiled(t)),
+                Err(e @ (Error::NeedData { .. } | Error::Whole(_))) => Err(e),
+                Err(e) => Err(Error::Whole(e.to_string())),
+            },
+            _ => Ok(Source::Tiff(TiffSource::open(store)?)),
+        }
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
         match self {
             Source::Raster { raster, .. } => raster.full_dimensions(),
             Source::Tiff(t) => t.dimensions(),
+            #[cfg(feature = "jp2")]
+            Source::Jp2Tiled(j) => j.dimensions(),
             #[cfg(feature = "jp2")]
             Source::Jp2(j) => j.dimensions(),
         }
@@ -130,6 +167,8 @@ impl Source {
             Source::Raster { has_alpha, .. } => *has_alpha,
             Source::Tiff(t) => t.has_alpha(),
             #[cfg(feature = "jp2")]
+            Source::Jp2Tiled(j) => j.has_alpha(),
+            #[cfg(feature = "jp2")]
             Source::Jp2(j) => j.has_alpha(),
         }
     }
@@ -139,21 +178,36 @@ impl Source {
             Source::Raster { .. } => "raster",
             Source::Tiff(_) => "tiff",
             #[cfg(feature = "jp2")]
-            Source::Jp2(_) => "jp2",
+            Source::Jp2Tiled(_) | Source::Jp2(_) => "jp2",
+        }
+    }
+
+    /// How the source is read: `tiled` (TIFF, or JP2 tile by tile from its
+    /// tile-part index) or `whole` (decoded as one image).
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Source::Tiff(_) => "tiled",
+            #[cfg(feature = "jp2")]
+            Source::Jp2Tiled(_) => "tiled",
+            _ => "whole",
         }
     }
 
     pub fn levels(&self) -> usize {
         match self {
             Source::Tiff(t) => t.level_count(),
+            #[cfg(feature = "jp2")]
+            Source::Jp2Tiled(j) => j.levels(),
             _ => 1,
         }
     }
 
     pub fn set_max_pixels(&mut self, _max: u64) {
         #[cfg(feature = "jp2")]
-        if let Source::Jp2(j) = self {
-            j.set_max_pixels(_max);
+        match self {
+            Source::Jp2(j) => j.set_max_pixels(_max),
+            Source::Jp2Tiled(j) => j.set_max_pixels(_max),
+            _ => {}
         }
     }
 
@@ -162,6 +216,8 @@ impl Source {
         match self {
             Source::Raster { raster, .. } => raster.render(region, out_w, out_h),
             Source::Tiff(t) => t.render(region, out_w, out_h),
+            #[cfg(feature = "jp2")]
+            Source::Jp2Tiled(j) => j.render(region, out_w, out_h),
             #[cfg(feature = "jp2")]
             Source::Jp2(j) => j.render(region, out_w, out_h),
         }

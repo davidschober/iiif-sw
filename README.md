@@ -43,7 +43,7 @@ experiment offloads it to the client for any viewer, through a script in the pag
       │ GET {image service}/{region}/{size}/{rotation}/{quality}.{format}
       ▼
 [ Service Worker  web/sw.js ] ── Cache API: rendered tiles + source blocks
-      │ GET {source URL}   (HTTP Range requests for TIFF, whole file otherwise)
+      │ GET {source URL}   (HTTP Range requests for TIFF and indexed JPEG 2000, whole file otherwise)
       ▼
 [ iiif_wasm  crates/iiif-wasm ] parse → plan → decode → region/size → rotate → quality → encode
       │
@@ -56,7 +56,7 @@ What runs in the browser:
 | :--- | :--- | :--- |
 | Pyramidal/tiled TIFF | Reads only the IFDs and the tiles a request needs (Range requests), from the nearest pyramid level | planar config, unusual colour models |
 | JPEG / PNG / WebP / GIF / BMP | Whole file once, mip levels built on demand | images over the pixel budget (40 MP default) |
-| JPEG 2000 | Pure-Rust decode (`hayro-jpeg2000`) at the smallest wavelet resolution that satisfies the request | zoom levels whose decode would exceed the pixel budget |
+| JPEG 2000 | Pure-Rust decode (`hayro-jpeg2000`), one JP2 tile at a time, at the smallest wavelet resolution that satisfies the request. With a TLM index, only the needed tiles' tile-parts are fetched, in byte ranges; without one, the file is downloaded once ([details](docs/jp2-range-requests.md)). Codestreams that can't be indexed (PPM headers, subsampled components) are decoded as one image | decodes that would exceed the pixel budget |
 | PDF pages, `.pdf` output | none | always |
 
 Fallback is per request, so registering the worker never makes a page worse. Add

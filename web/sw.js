@@ -5,7 +5,7 @@
  *        │ GET {image-service}/{region}/{size}/{rotation}/{quality}.{format}
  *        ▼
  *   [ this Service Worker ] ── Cache API: rendered tiles + source blocks
- *        │ GET {source URL}  (HTTP Range for TIFF, whole file otherwise)
+ *        │ GET {source URL}  (HTTP Range for TIFF and tiled JPEG 2000, whole file otherwise)
  *        ▼
  *   [ iiif_wasm (Rust → WebAssembly) ] decode → region → size → rotate → quality → encode
  *        │
@@ -140,6 +140,11 @@ const settingsReady = caches
   })
   .catch(() => {});
 
+// Bytes read first from every source: enough to identify it and, usually, to
+// parse a JPEG 2000 main header. Kept small: the JP2 tile-parts of a thumbnail
+// are often only a few KB.
+const FIRST_READ = 32 * 1024;
+
 const stats = { wasm: 0, cache: 0, server: 0, badRequest: 0, errors: 0, upgradedInfo: 0, sourceBytes: 0, rangeRequests: 0, renderMs: 0 };
 const channel = 'BroadcastChannel' in self ? new BroadcastChannel('iiif-wasm') : null;
 
@@ -179,7 +184,7 @@ self.addEventListener('message', (event) => {
           const r = await p.catch((e) => ({ source: null, reason: String(e) }));
           services[base] = r.source ? `${r.via}: ${r.source}` : `server (${r.reason})`;
         }
-        reply({ version: CLIENT_VERSION, enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], services, recentFallbacks });
+        reply({ version: CLIENT_VERSION, enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], sourceModes: Object.fromEntries(sourceModes), services, recentFallbacks });
         break;
       }
       case 'set-enabled':
@@ -206,6 +211,7 @@ self.addEventListener('message', (event) => {
       case 'clear':
         for (const entry of sources.values()) entry.then((e) => e.src && e.src.free()).catch(() => {});
         sources.clear();
+        sourceModes.clear();
         serviceCache.clear();
         noSource.clear();
         await Promise.all([caches.delete(TILE_CACHE), caches.delete(SOURCE_CACHE), caches.delete(META_CACHE)]);
@@ -568,6 +574,8 @@ async function passthrough(req, url, reason) {
 // ---------------------------------------------------------------------------
 
 const sources = new Map(); // sourceUrl -> Promise<entry>
+// sourceUrl -> how it is read, e.g. "jp2: ranged, tiled" (shown by IIIFWasm.stats()).
+const sourceModes = new Map();
 
 function getSource(key) {
   let p = sources.get(key);
@@ -597,7 +605,7 @@ async function openSource(url) {
   const length = Number(validator.slice(validator.lastIndexOf('|') + 1)) || null;
   const entry = { url, inflight: new Map(), validator, length, src: null };
 
-  const first = await fetchBlockRange(entry, 0, 0, true);
+  const first = await fetchRange(entry, 0, FIRST_READ, true);
   const total = first.total;
   const kind = wasm.sniffFormat(first.bytes.subarray(0, 32));
   log('open', url, kind, total, 'bytes');
@@ -606,27 +614,32 @@ async function openSource(url) {
 
   if (wasm.supportsRanges(kind) && total > first.bytes.byteLength) {
     entry.src = wasm.IiifSource.ranged(total, CONFIG.maxPixels);
-    entry.src.addBlocks(0, first.bytes);
+    entry.src.addRange(0, first.bytes);
     const opened = await renderWithData(entry, null);
-    if (opened.status !== 'ok') {
-      const reason = `${opened.status}: ${opened.message}`;
-      opened.free();
-      entry.src.free();
-      return { passthrough: true, reason };
-    }
+    const status = opened.status;
+    const reason = `${status}: ${opened.message}`;
     opened.free();
-    return entry;
+    if (status === 'ok') {
+      sourceModes.set(url, `${kind}: ranged, ${entry.src.mode}`);
+      return entry;
+    }
+    entry.src.free();
+    entry.src = null;
+    // A JP2 without a tile-part index: download it whole (below).
+    if (status !== 'whole') return { passthrough: true, reason };
+    log('whole', url, reason);
   }
 
   // Formats that need the whole file.
   if (total > CONFIG.maxSourceBytes) return { passthrough: true, reason: `source too large (${total} bytes)` };
   let bytes = first.bytes;
-  if (total > bytes.byteLength) bytes = await fetchWhole(entry);
+  if (total > bytes.byteLength) bytes = await fetchWhole(entry, first.bytes);
   try {
     entry.src = wasm.IiifSource.fromBytes(bytes, CONFIG.maxPixels);
   } catch (e) {
     return { passthrough: true, reason: String(e) };
   }
+  sourceModes.set(url, `${kind}: whole file, ${entry.src.mode}`);
   return entry;
 }
 
@@ -639,8 +652,11 @@ async function renderWithData(entry, params) {
     const out = params === null ? entry.src.open() : entry.src.render(params);
     if (out.status !== 'need') return out;
     const blocks = Array.from(out.blocks);
+    const flat = Array.from(out.ranges);
     out.free();
-    await fetchBlocks(entry, blocks);
+    const ranges = [];
+    for (let i = 0; i + 1 < flat.length; i += 2) ranges.push([flat[i], flat[i + 1]]);
+    await Promise.all([blocks.length && fetchBlocks(entry, blocks), ranges.length && fetchRanges(entry, ranges)]);
   }
   throw new Error('too many data round trips');
 }
@@ -650,6 +666,7 @@ async function renderWithData(entry, params) {
 // ---------------------------------------------------------------------------
 
 const blockKey = (entry, i) => `${entry.url}?iiif-wasm-block=${i}&v=${encodeURIComponent(entry.validator)}`;
+const rangeKey = (entry, a, b) => `${entry.url}?iiif-wasm-range=${a}-${b}&v=${encodeURIComponent(entry.validator)}`;
 
 /** Last-Modified/Content-Length validator; cached blocks are keyed by it so a changed master is never mixed with stale bytes. */
 async function sourceValidator(url) {
@@ -696,7 +713,7 @@ async function fetchBlocks(entry, blocks) {
   }
   await Promise.all(
     runs.map(([a, b]) => {
-      const p = fetchBlockRange(entry, a, b, false).then(({ bytes, firstBlock }) => {
+      const p = fetchBlockRange(entry, a, b).then(({ bytes, firstBlock }) => {
         if (entry.src) entry.src.addBlocks(firstBlock, bytes);
       });
       for (let i = a; i <= b; i++) entry.inflight.set(i, p);
@@ -709,44 +726,11 @@ async function fetchBlocks(entry, blocks) {
   await Promise.all(blocks.map((i) => entry.inflight.get(i)).filter(Boolean));
 }
 
-/** Fetch blocks a..b (inclusive). Returns { bytes, total }. */
-async function fetchBlockRange(entry, a, b, isFirst) {
+/** Fetch blocks a..b (inclusive). Returns { bytes, firstBlock }. */
+async function fetchBlockRange(entry, a, b) {
   const BS = wasm.blockSize();
   const cache = await caches.open(SOURCE_CACHE);
-
-  if (isFirst) {
-    const hit = await cache.match(blockKey(entry, 0));
-    const meta = await cache.match(`${blockKey(entry, 0)}&meta`);
-    if (hit && meta) {
-      return { bytes: new Uint8Array(await hit.arrayBuffer()), total: Number(await meta.text()), firstBlock: 0 };
-    }
-  }
-
-  const start = a * BS;
-  const end = (b + 1) * BS - 1;
-  const res = await fetch(entry.url, { headers: { Range: `bytes=${start}-${end}` } });
-  stats.rangeRequests++;
-  if (!res.ok) throw new Error(`source ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  stats.sourceBytes += bytes.byteLength;
-
-  let total;
-  let offset = start;
-  if (res.status === 206) {
-    // Cross-origin, Content-Range is only readable if the host lists it in
-    // Access-Control-Expose-Headers; fall back to the HEAD Content-Length
-    // (always readable). The offset is the one we asked for.
-    const cr = res.headers.get('content-range');
-    total = cr ? Number(cr.split('/')[1]) : entry.length;
-    if (!Number.isFinite(total) || total <= 0) {
-      throw new Error('206 without a readable Content-Range or Content-Length (expose Content-Range via CORS)');
-    }
-    if (cr && !cr.startsWith(`bytes ${start}-`)) throw new Error(`unexpected Content-Range ${cr}`);
-  } else {
-    // Server ignored the Range header and sent the whole file.
-    total = bytes.byteLength;
-    offset = 0;
-  }
+  const { bytes, total, offset } = await rangeRequest(entry, a * BS, (b + 1) * BS);
 
   // Store each complete block (and the trailing partial block at EOF).
   const puts = [];
@@ -757,27 +741,94 @@ async function fetchBlockRange(entry, a, b, isFirst) {
       puts.push(cache.put(blockKey(entry, i), new Response(chunk.slice())));
     }
   }
+  Promise.all(puts).catch(() => {});
+  return { bytes, firstBlock: offset / BS };
+}
+
+/** Fetch the byte ranges `[start, end)` a JP2 asked for (already merged by the decoder). */
+async function fetchRanges(entry, ranges) {
+  await Promise.all(
+    ranges.map(([a, b]) => {
+      const key = `${a}-${b}`;
+      if (!entry.inflight.has(key)) {
+        const p = fetchRange(entry, a, b, false)
+          .then(({ bytes, offset }) => entry.src && entry.src.addRange(offset, bytes))
+          .finally(() => entry.inflight.delete(key));
+        entry.inflight.set(key, p);
+      }
+      return entry.inflight.get(key);
+    }),
+  );
+}
+
+/**
+ * Fetch bytes `[a, b)`, Cache API first. The first read of a source also
+ * records the file's total size. Returns { bytes, total, offset }.
+ */
+async function fetchRange(entry, a, b, isFirst) {
+  const cache = await caches.open(SOURCE_CACHE);
+  const key = rangeKey(entry, a, b);
+  const hit = await cache.match(key);
+  const meta = isFirst ? await cache.match(`${key}&meta`) : null;
+  if (hit && (!isFirst || meta)) {
+    return { bytes: new Uint8Array(await hit.arrayBuffer()), total: meta ? Number(await meta.text()) : entry.length, offset: a };
+  }
+  const got = await rangeRequest(entry, a, b);
+  const puts = [];
+  if (got.offset === a) puts.push(cache.put(key, new Response(got.bytes.slice())));
   if (isFirst) {
-    puts.push(cache.put(`${blockKey(entry, 0)}&meta`, new Response(String(total))));
+    puts.push(cache.put(`${key}&meta`, new Response(String(got.total))));
     puts.push(rememberValidator(entry));
   }
   Promise.all(puts).catch(() => {});
-
-  return { bytes, total, firstBlock: offset / BS };
+  return got;
 }
 
-/** Whole-file download for formats without random access (JPEG, PNG, JP2...). */
-async function fetchWhole(entry) {
+/** One HTTP Range request for `[start, end)`. Returns { bytes, total, offset }. */
+async function rangeRequest(entry, start, end) {
+  const res = await fetch(entry.url, { headers: { Range: `bytes=${start}-${end - 1}` } });
+  stats.rangeRequests++;
+  if (!res.ok) throw new Error(`source ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  stats.sourceBytes += bytes.byteLength;
+  if (res.status !== 206) {
+    // Server ignored the Range header and sent the whole file.
+    return { bytes, total: bytes.byteLength, offset: 0 };
+  }
+  // Cross-origin, Content-Range is only readable if the host lists it in
+  // Access-Control-Expose-Headers; fall back to the HEAD Content-Length
+  // (always readable). The offset is the one we asked for.
+  const cr = res.headers.get('content-range');
+  const total = cr ? Number(cr.split('/')[1]) : entry.length;
+  if (!Number.isFinite(total) || total <= 0) {
+    throw new Error('206 without a readable Content-Range or Content-Length (expose Content-Range via CORS)');
+  }
+  if (cr && !cr.startsWith(`bytes ${start}-`)) throw new Error(`unexpected Content-Range ${cr}`);
+  return { bytes, total, offset: start };
+}
+
+/**
+ * Whole-file download for formats without random access (JPEG, PNG, JP2 with
+ * no tile-part index...). `head` is the first read, so only the rest is fetched.
+ */
+async function fetchWhole(entry, head) {
   const cache = await caches.open(SOURCE_CACHE);
   const key = `${entry.url}?iiif-wasm-whole&v=${encodeURIComponent(entry.validator)}`;
   const hit = await cache.match(key);
   if (hit) return new Uint8Array(await hit.arrayBuffer());
-  const res = await fetch(entry.url);
+  const res = await fetch(entry.url, { headers: { Range: `bytes=${head.byteLength}-` } });
   if (!res.ok) throw new Error(`source ${res.status}`);
-  const buf = await res.arrayBuffer();
-  stats.sourceBytes += buf.byteLength;
-  cache.put(key, new Response(buf.slice(0))).catch(() => {});
-  return new Uint8Array(buf);
+  const rest = new Uint8Array(await res.arrayBuffer());
+  stats.rangeRequests++;
+  stats.sourceBytes += rest.byteLength;
+  let buf = rest;
+  if (res.status === 206) {
+    buf = new Uint8Array(head.byteLength + rest.byteLength);
+    buf.set(head, 0);
+    buf.set(rest, head.byteLength);
+  }
+  cache.put(key, new Response(buf.slice())).catch(() => {});
+  return buf;
 }
 
 // ---------------------------------------------------------------------------

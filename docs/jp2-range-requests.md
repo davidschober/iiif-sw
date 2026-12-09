@@ -1,8 +1,9 @@
-# Plan: HTTP Range requests for tiled JPEG 2000 sources
+# HTTP Range requests for tiled JPEG 2000 sources
 
-Status: **planned, not implemented. Both decoder risks are spiked and pass.** Written 2026-12-07,
-revised 2026-12-09 (measurements, encoder survey, two decoder spikes). The live check is
-[`examples/jp2.html`](https://davidschober.github.io/iiif-sw/examples/jp2.html).
+Status: **implemented** (2026-12-09). Planned 2026-12-07, revised 2026-12-09 with measurements, an
+encoder survey and two decoder spikes (kept below). The live check is
+[`examples/jp2.html`](https://davidschober.github.io/iiif-sw/examples/jp2.html). See
+[Implementation](#implementation) for what shipped and how it differs from the plan.
 
 ## Problem
 
@@ -150,3 +151,57 @@ because the subset path's sizes will often be non-multiples too.
 - **Publishing**: absolutezero could publish JP2 sources once this lands. At 20:1, OpenJPEG output for
   the docks photo is about the same size as the pyramidal JPEG TIFF (0.91 vs 0.85 MB), so the gain is
   mostly for collections that already store JP2s.
+
+## Implementation
+
+Code: `crates/iiif-wasm/src/source/j2k.rs` (index, one-tile codestream), `source/jp2.rs` (`Jp2Tiled`, and
+`Jp2Source`, the whole-image fallback), `store.rs` (byte ranges), `web/sw.js`. Tests:
+`crates/iiif-wasm/tests/jp2.rs` and the `j2k` unit tests.
+
+How it differs from the plan above:
+
+- **Byte ranges, not blocks.** The docks fixture's tile-parts are 1–15 KB, so 256 KB blocks would fetch most
+  of the file for any request. The store now holds arbitrary non-overlapping extents. A JP2 asks for exact
+  `[start, end)` ranges (`Outcome.ranges`, answered with `addRange()`), merged when under 2 KB apart. TIFF
+  still asks for blocks, and both share the same extents.
+- **A 32 KB first read** for every source (was one 256 KB block). It identifies the file and usually holds the
+  whole JP2 main header. A header that runs past it (Kakadu's TLM for 6,120 parts is 37 KB) costs one more
+  round trip, read 64 KB ahead. TIFF asks for whatever blocks it still needs.
+- **One tile per decode.** Instead of one sub-codestream for a rectangle of tiles, every JP2 tile is decoded on
+  its own (SIZ rewritten to that tile), cached (128 MB of decoded tiles per source), and stitched into the
+  region. Memory is bounded by one tile, and neighbouring requests reuse decodes. Stitching is exact, because
+  tile edges at reduction `r` land on `ceil(x / 2^r)` on both sides.
+- **Whole files are tiled too.** `fromBytes()` indexes a JP2 from TLM or by walking the SOT chain, so
+  downloaded JP2s also decode tile by tile, and deep zoom on them no longer needs the server. Codestreams the
+  index rejects (PPM, subsampled components, broken TLM) use the old whole-image decode.
+- **No TLM over the network → `whole`.** Walking SOT headers with range reads (one round trip per hop) is not
+  implemented. `open()` returns the new `whole` status, and the worker downloads the rest of the file after
+  its first read. The first bytes are no longer fetched twice (the old 129%).
+- **Resolution tile-parts are detected, not assumed**: RLCP or RPCL, no POC, no palette, and every tile has
+  exactly `levels + 1` non-empty parts. Otherwise all of a tile's parts are fetched (still a tile-level cut).
+- **Level choice uses rounded-up sizes.** A 188 px thumbnail of a 3000 px image is level 4 (⌈3000/16⌉ = 188),
+  not level 3. That halves the thumbnail's bytes.
+- **Rounding bug**: fixed in `Raster` (a level pixel `i` covers source pixels `[i·2^r, (i+1)·2^r)`), which also
+  corrects odd-sized mip levels of ordinary rasters. hayro must still be asked for `width >> r`, because it
+  picks the level with an integer `log2(W / target)`, and asking for ⌈W/2^r⌉ makes it skip one level fewer.
+- Alpha is known after the first tile decode (hayro can't parse a codestream with no tile-parts), so
+  `render()` reads `has_alpha()` after rendering.
+
+Measured (docks-tlm.jp2, 889 KB, 24 tiles; same numbers natively and in Chrome):
+
+| Request | Fetched | Share | Budget | Round trips after the first read |
+| :--- | ---: | ---: | ---: | ---: |
+| Thumbnail, `full/188,` | 71 KB | 8.0% | 10% | 1 (24 ranges, in parallel) |
+| One tile, full resolution | 70 KB | 7.9% | 10% | 1 |
+| 2×2 tiles, full resolution | 185 KB | 20.8% | 25% | 1 |
+| Quarter size, `full/750,` | 375 KB | 42.2% | 50% | 1 |
+
+Full-resolution tiles are byte-identical to a full-image hayro decode, on both fixtures, including partial
+edge tiles. Ranged output is byte-identical to in-memory output.
+
+Follow-ups:
+
+- SOT walk over the network for large tiled files without TLM, batched where tile-parts are small.
+- Precinct-level ranges from PLT (Kakadu files have them) for very large tiles.
+- Check more real files (only one archive.org Kakadu file has been inspected), and measure WASM memory on
+  4096² tiles in the browser.
