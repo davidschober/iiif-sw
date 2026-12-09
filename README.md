@@ -5,14 +5,37 @@ Client-side IIIF Image API rendering in a Service Worker. Add one script tag to 
 rendered **in the browser** by a Rust → WebAssembly build of the IIIF image pipeline, reading
 byte ranges straight from the source file.
 
-**Demo, no IIIF server involved:** https://davidschober.github.io/iiif-sw/
+**Demos:** https://davidschober.github.io/iiif-sw/ (Mirador, Clover, Universal Viewer, a
+[Canopy site](https://davidschober.github.io/canopy-nara/), and a page with no IIIF server at all).
+
+## In short
+
+1. **Advertise the source** in each image's `info.json` with one `service` entry
+   ([spec](docs/source-service.md)):
+   ```json
+   "service": [{
+     "id": "https://example.org/masters/ledger.tif",
+     "type": "ImageSource1",
+     "profile": "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md",
+     "format": "image/tiff", "width": 6000, "height": 4000
+   }]
+   ```
+2. **Load the worker** on your pages: `<script src="/iiif-wasm/register.js"></script>`, with a
+   [release](#releases) installed at `/iiif-wasm/`.
+
+Where it fits:
+
+- **Static hosting, no IIIF server:** level 0 previews plus a source TIFF (e.g. GitHub Pages, via
+  [absolutezero](https://github.com/davidschober/absolutezero)); the worker gives viewers full deep zoom.
+- **In front of an existing IIIF server:** add the same entry to its `info.json`. Pages that load the worker
+  render their own tiles, so the server only hands out byte ranges of the source, while everything else
+  (other formats, PDFs, viewers without the worker) still goes to the server.
+- **No `info.json` at all:** map an image-service prefix to source files with `data-static`.
 
 This idea was originally Justin Coyne's. He used client-side processing in a viewer; this
 experiment offloads it to the client for any viewer, through a script in the page's head.
 
-It works in front of **any** IIIF Image API service, as long as it can find the raw source file
-(see [Where the source comes from](#where-the-source-comes-from)), and with **no IIIF server at
-all**, reading from a static host such as GitHub Pages or an S3 bucket.
+## How it works
 
 ```
 [ <img> / Mirador / Clover / UV ]
@@ -134,7 +157,7 @@ cargo test --workspace
 ./scripts/build-wasm.sh                            # -> web/pkg/
 ./scripts/package-client.sh 0.2.1-dev              # -> dist/iiif-sw-0.2.1-dev.tar.gz
 
-cd web && python3 -m http.server 8765              # demo at http://localhost:8765/examples/
+cd web && python3 -m http.server 8765              # demo site at http://localhost:8765/
 ```
 
 A native harness runs the same renderer without a browser, including a simulated Range mode:
@@ -149,5 +172,6 @@ cargo run -p iiif-wasm --example render --release -- sample.tif 0,0,1024,1024/51
   with servers (rust-iiif depends on it by git tag) so client and server output agree.
 - `crates/iiif-wasm`: the renderer (`image`, `tiff`, `hayro-jpeg2000`, `wasm-bindgen`).
 - `web/sw.js`, `web/register.js`: the Service Worker and the page-side loader.
-- `web/examples/`: the demo, published to GitHub Pages by `.github/workflows/pages.yml`.
+- `web/index.html`, `web/examples/`: the demo site (overview, Mirador, Clover, UV, no-server), published to
+  GitHub Pages by `.github/workflows/pages.yml`. The viewers load the absolutezero-nara collection.
 - `docs/`: the source image service spec, the release runbook, the npm plan, ranged JPEG 2000.

@@ -1,5 +1,75 @@
 <!doctype html>
-<meta charset="utf-8">
-<title>iiif-sw</title>
-<meta http-equiv="refresh" content="0; url=examples/">
-<a href="examples/">iiif-sw demo</a>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>iiif-sw</title>
+  <meta name="description" content="Render IIIF Image API tiles in the browser from the source image file.">
+  <link rel="stylesheet" href="examples/common.css">
+  <script src="examples/demo.js"></script>
+  <style>
+    .demos { display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: 10px; margin: 12px 0; }
+    .demos a { display: block; padding: 10px 12px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; text-decoration: none; color: var(--fg); }
+    .demos a strong { display: block; color: var(--accent); }
+    .demos a span { font-size: 0.9em; color: var(--muted); }
+    .lead { font-size: 1.08rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>iiif-sw</h1>
+    <p class="lead">
+      A Service Worker that renders IIIF Image API tiles <strong>in the browser</strong>, in WebAssembly,
+      straight from the source image. Any viewer works unchanged: Mirador, Clover, Universal Viewer,
+      OpenSeadragon, plain <code>&lt;img&gt;</code> tags.
+    </p>
+
+    <h2>1. Advertise the source in info.json</h2>
+    <p>Add one entry to the image service's <code>service</code> list, pointing at the file its pixels come from:</p>
+<pre>"service": [{
+  "id": "https://example.org/masters/ledger.tif",
+  "type": "ImageSource1",
+  "profile": "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md",
+  "format": "image/tiff",
+  "width": 6000, "height": 4000
+}]</pre>
+    <p class="muted">
+      A tiled, pyramidal TIFF works best; the file's host needs HTTP <code>Range</code> and CORS.
+      Width and height must match <code>info.json</code>.
+      <a href="https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md">The spec</a>.
+    </p>
+
+    <h2>2. Load the worker on your pages</h2>
+<pre>&lt;script src="/iiif-wasm/register.js"&gt;&lt;/script&gt;</pre>
+    <p class="muted">
+      Install a <a href="https://github.com/davidschober/iiif-sw/releases">release</a> at <code>/iiif-wasm/</code>
+      (a worker must be same-origin with the page). Then start your viewer as usual, or after
+      <code>IIIFWasm.ready</code>.
+    </p>
+
+    <h2>Where it fits</h2>
+    <ul>
+      <li><strong>Static hosting, no IIIF server.</strong> Publish level 0 previews plus the source TIFF, e.g. on
+        GitHub Pages. The worker gives viewers full deep zoom.</li>
+      <li><strong>In front of an existing IIIF server.</strong> Add the same entry to its <code>info.json</code>. Pages
+        that load the worker render their own tiles, so the server only hands out byte ranges of the source.
+        Everything else (other formats, PDFs, viewers without the worker) goes to the server as before.</li>
+      <li><strong>No info.json at all.</strong> Map an image-service prefix to source files with
+        <code>data-static</code>, and the worker answers <code>info.json</code> too.</li>
+    </ul>
+    <p class="muted">Anything the worker can't render is passed through, so adding it never makes a page worse.</p>
+
+    <h2>Try it</h2>
+    <p class="muted">The viewers below load <a href="https://davidschober.github.io/absolutezero-nara/">a static collection</a>
+      of 15 NARA photographs and posters (public domain, via Wikimedia Commons): level 0 previews plus one TIFF per image.</p>
+    <div class="demos">
+      <a href="examples/mirador.html"><strong>Mirador</strong><span>Mirador 4 with the whole collection.</span></a>
+      <a href="examples/clover.html"><strong>Clover</strong><span>Samvera's Clover web component.</span></a>
+      <a href="examples/uv.html"><strong>Universal Viewer</strong><span>UV 4, embedded.</span></a>
+      <a href="https://davidschober.github.io/canopy-nara/"><strong>Canopy ↗</strong><span>A Canopy IIIF site built from the same collection.</span></a>
+      <a href="examples/static.html"><strong>No IIIF server</strong><span>OpenSeadragon on info.json files that exist nowhere.</span></a>
+    </div>
+  </main>
+  <script>Demo.header();</script>
+</body>
+</html>

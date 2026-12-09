@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mirador · iiif-sw</title>
+  <link rel="stylesheet" href="common.css">
+  <script src="../register.js" data-badge></script>
+  <script src="demo.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mirador@4.3.0/dist/mirador.min.js"></script>
+</head>
+<body>
+  <div id="toolbar"></div>
+  <div id="mirador" class="viewer-host"></div>
+  <script>
+    Demo.manifestPage((manifestId, all) => {
+      Mirador.viewer({
+        id: 'mirador',
+        windows: [{ manifestId, thumbnailNavigationPosition: 'far-bottom' }],
+        catalog: all.map((m) => ({ manifestId: m.id })),
+        window: { allowClose: false, sideBarOpenByDefault: false },
+        workspaceControlPanel: { enabled: false },
+      });
+    });
+  </script>
+</body>
+</html>
