@@ -22,10 +22,9 @@ Worker must be same-origin with the page: each website hosts a two-line shim and
 
 Decisions made in the split:
 
-- The source-service **profile URI is unchanged**
-  (`https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md`). It is an
-  identifier; changing it would be a breaking change for published data. That path
-  now holds a stub pointing here.
+- The source-service **profile URI moved** to `https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md` in 0.2.3.
+  Clients accept the old rust-iiif URI too, so data published before the move keeps working.
+  The old path in rust-iiif holds a stub pointing here.
 - Releases: tag `vX.Y.Z`, tarball `iiif-sw-X.Y.Z.tar.gz`. It still unpacks to `iiif-wasm/`,
   the directory sites serve it from. 0.1.0 – 0.2.0 stay on rust-iiif's releases.
 - One version number for both crates and the release; the release workflow checks it.

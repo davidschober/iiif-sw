@@ -16,10 +16,12 @@ pub struct SizeEntry {
     pub height: u32,
 }
 
-/// Profile URI of the source image service (docs/source-service.md). It is an
-/// identifier, not a location: it keeps the URI the spec was first published
-/// under (in rust-iiif) so data and clients stay compatible.
-pub const SOURCE_SERVICE_PROFILE: &str = "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md";
+/// Profile URI of the source image service (docs/source-service.md).
+pub const SOURCE_SERVICE_PROFILE: &str = "https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md";
+
+/// The profile URI used before 0.2.3, when the spec lived in rust-iiif. Clients
+/// still accept it, so data published with it keeps working.
+pub const LEGACY_SOURCE_SERVICE_PROFILE: &str = "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md";
 
 /// A source image service (`ImageSource1`, docs/source-service.md): the file
 /// this image service's pixels come from, for client-side rendering.
@@ -181,7 +183,7 @@ mod tests {
             serde_json::json!([{
                 "id": "http://h/source/x.tif",
                 "type": "ImageSource1",
-                "profile": "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md",
+                "profile": "https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md",
                 "format": "image/tiff",
                 "width": 6000,
                 "height": 4000,

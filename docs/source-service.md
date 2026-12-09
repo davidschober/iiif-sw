@@ -4,10 +4,6 @@ An IIIF Image API `info.json` can advertise the file its pixels come from, so a
 client (the iiif-wasm Service Worker) can render tiles itself. It is a non-IIIF
 entry in the image service's `service` list:
 
-> The profile URI, `https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md`,
-> is where this spec was first published. It is kept as the identifier so existing data
-> keeps working; this copy, in [iiif-sw](https://github.com/davidschober/iiif-sw), is the
-> maintained one.
 
 ```json
 {
@@ -21,7 +17,7 @@ entry in the image service's `service` list:
     {
       "id": "https://example.org/iiif/images/ledger/source.tif",
       "type": "ImageSource1",
-      "profile": "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md",
+      "profile": "https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md",
       "format": "image/tiff",
       "width": 6000,
       "height": 4000,
@@ -91,3 +87,9 @@ sides of that change don't break anything: the worker finds no source and
 leaves the service alone, so viewers show the published previews (or the
 server's tiles) without client-side rendering. Upgrade, or roll back, a site's
 client and data together.
+
+The profile URI moved with the spec: until 0.2.2 it was
+`https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md`.
+Clients from 0.2.3 accept both URIs, and publishers emit the new one. Clients up
+to 0.2.2 know only the old URI, so give a site a 0.2.3+ client before (or together
+with) data that uses the new one; otherwise it shows previews only.

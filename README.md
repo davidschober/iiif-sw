@@ -16,7 +16,7 @@ byte ranges straight from the source file.
    "service": [{
      "id": "https://example.org/masters/ledger.tif",
      "type": "ImageSource1",
-     "profile": "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md",
+     "profile": "https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md",
      "format": "image/tiff", "width": 6000, "height": 4000
    }]
    ```
@@ -122,7 +122,7 @@ For each image service the worker looks for the raw file, in this order:
    "service": [{
      "id": "https://iiif.example.org/source/x.tif",
      "type": "ImageSource1",
-     "profile": "https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md",
+     "profile": "https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md",
      "format": "image/tiff", "width": 6000, "height": 4000
    }]
    ```

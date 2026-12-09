@@ -54,9 +54,12 @@ importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
 
 // Release version, stamped by scripts/package-client.sh (reported by IIIFWasm.stats()).
 const CLIENT_VERSION = 'dev';
-// Profile URIs that identify a source image service (docs/source-service.md).
-// The URI is the spec's original (rust-iiif) address, kept as a stable identifier.
-const SOURCE_PROFILES = ['https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md'];
+// Profile URIs that identify a source image service (docs/source-service.md):
+// the current one, and the one used before 0.2.3 (when the spec lived in rust-iiif).
+const SOURCE_PROFILES = [
+  'https://github.com/davidschober/iiif-sw/blob/main/docs/source-service.md',
+  'https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md',
+];
 
 const VERSION = 'v1';
 const TILE_CACHE = `iiif-wasm-tiles-${VERSION}`;
