@@ -115,7 +115,6 @@ fn rotation_and_mirroring_shape_the_output() {
 }
 
 #[test]
-#[ignore = "bug: arbitrary rotation reports the size before rotation"]
 fn outcome_size_is_the_encoded_size() {
     let mut src = source(false);
     for params in ["full/max/0/default.png", "full/max/90/default.png", "full/max/45/default.png"] {
