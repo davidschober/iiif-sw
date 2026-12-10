@@ -332,13 +332,8 @@ impl IiifSource {
         }
         let region_img = source.render(p.region, p.width, p.height)?;
         let has_alpha = source.has_alpha(); // after render: a tiled JP2 learns it from its first tile
-        let bytes = render::finish(region_img, &p, has_alpha)?;
-        let (ow, oh) = if p.is_orthogonal_rotation() && (p.rotation == 90.0 || p.rotation == 270.0) {
-            (p.height, p.width)
-        } else {
-            (p.width, p.height)
-        };
-        Ok(Outcome::ok(bytes, p.format.mime(), ow, oh))
+        let out = render::finish(region_img, &p, has_alpha)?;
+        Ok(Outcome::ok(out.bytes, p.format.mime(), out.width, out.height))
     }
 }
 

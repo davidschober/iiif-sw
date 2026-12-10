@@ -11,7 +11,14 @@ use crate::error::{Error, Result};
 
 pub const JPEG_QUALITY: u8 = 85;
 
-pub fn finish(img: RgbaImage, plan: &Plan, has_alpha: bool) -> Result<Vec<u8>> {
+/// An encoded image and its pixel size (after rotation).
+pub struct Encoded {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn finish(img: RgbaImage, plan: &Plan, has_alpha: bool) -> Result<Encoded> {
     // 3a. Mirror (before rotation).
     let img = if plan.mirror { imageops::flip_horizontal(&img) } else { img };
 
@@ -29,6 +36,8 @@ pub fn finish(img: RgbaImage, plan: &Plan, has_alpha: bool) -> Result<Vec<u8>> {
     } else {
         (rotate_arbitrary(&img, plan.rotation), true)
     };
+
+    let (width, height) = img.dimensions();
 
     // 4. Quality + 5. Format.
     let alpha_ok = matches!(plan.format, Format::Png | Format::Webp | Format::Gif | Format::Tif);
@@ -80,7 +89,7 @@ pub fn finish(img: RgbaImage, plan: &Plan, has_alpha: bool) -> Result<Vec<u8>> {
         Format::Tif => dynimg.write_to(&mut out, ImageFormat::Tiff)?,
         Format::Pdf => return Err(Error::Fallback("PDF output is rendered by the server".into())),
     }
-    Ok(out.into_inner())
+    Ok(Encoded { bytes: out.into_inner(), width, height })
 }
 
 /// Composite onto white and drop alpha.

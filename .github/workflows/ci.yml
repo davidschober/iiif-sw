@@ -18,6 +18,10 @@ jobs:
           tool: wasm-bindgen@0.2.130
       - name: Test
         run: cargo test --workspace
+      - name: Test without JPEG 2000
+        run: cargo test -p iiif-wasm --no-default-features
+      - name: Check JavaScript syntax
+        run: node --check web/sw.js && node --check web/register.js
       - name: Build and package
         run: ./scripts/package-client.sh 0.0.0-ci
       - name: WASM size budget (3 MB)
