@@ -146,7 +146,7 @@ support and CORS.
 
 Sites pin a released tarball instead of building Rust. Tag `vX.Y.Z` and
 `.github/workflows/release.yml` publishes `iiif-sw-X.Y.Z.tar.gz` (unpacking to `iiif-wasm/` with
-`sw.js`, `register.js`, `pkg/`, `VERSION`) and its SHA-256 as a GitHub Release. Releases up to
+`sw.js`, `sw-lib.js`, `register.js`, `pkg/`, `VERSION`) and its SHA-256 as a GitHub Release. Releases up to
 0.2.0 were made from rust-iiif and stay there. See [docs/client-releases.md](docs/client-releases.md).
 
 ## Building
@@ -172,7 +172,8 @@ cargo run -p iiif-wasm --example render --release -- sample.tif 0,0,1024,1024/51
 - `crates/iiif-core`: IIIF Image API 3 URL parsing, region/size planning, `info.json` types. Shared
   with servers (rust-iiif depends on it by git tag) so client and server output agree.
 - `crates/iiif-wasm`: the renderer (`image`, `tiff`, `hayro-jpeg2000`, `wasm-bindgen`).
-- `web/sw.js`, `web/register.js`: the Service Worker and the page-side loader.
+- `web/sw.js`, `web/register.js`: the Service Worker and the page-side loader. `web/sw-lib.js` holds
+  the worker's pure helpers (URL parsing, templates, discovery), tested by `node --test 'web/test/*.test.js'`.
 - `web/index.html`, `web/examples/`: the demo site (overview, plain `<img>` tags, Mirador, Clover, UV, no-server), published to
   GitHub Pages by `.github/workflows/pages.yml`. The viewers load the absolutezero-nara collection.
 - `docs/`: the source image service spec, the release runbook, the npm plan, ranged JPEG 2000.

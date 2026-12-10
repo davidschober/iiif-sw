@@ -174,6 +174,12 @@
     document.body.appendChild(el);
     const $ = (k) => el.querySelector(`[data-k="${k}"]`);
     let enabled = true;
+    const showEnabled = (on) => {
+      enabled = on;
+      $('state').textContent = on ? 'active' : 'disabled';
+      $('state').style.color = on ? '#81c995' : '#fbbc04';
+      $('toggle').textContent = on ? 'Disable' : 'Enable';
+    };
     const paint = (s) => {
       if (!s) return;
       $('counts').textContent = `wasm ${s.wasm || 0} · cache ${s.cache || 0} · server ${s.server || 0}`;
@@ -186,10 +192,7 @@
         return;
       }
       const info = await api.stats();
-      enabled = !info || info.enabled;
-      $('state').textContent = enabled ? 'active' : 'disabled';
-      $('state').style.color = enabled ? '#81c995' : '#fbbc04';
-      $('toggle').textContent = enabled ? 'Disable' : 'Enable';
+      showEnabled(!info || info.enabled);
       if (info) paint(info.stats);
     });
     api.onTile((e) => {
@@ -199,11 +202,8 @@
       $('last').title = e.reason || '';
     });
     $('toggle').onclick = async () => {
-      enabled = !enabled;
-      await api.setEnabled(enabled);
-      $('state').textContent = enabled ? 'active' : 'disabled';
-      $('state').style.color = enabled ? '#81c995' : '#fbbc04';
-      $('toggle').textContent = enabled ? 'Disable' : 'Enable';
+      await api.setEnabled(!enabled);
+      showEnabled(!enabled);
     };
     $('clear').onclick = async () => {
       await api.clearCache();
