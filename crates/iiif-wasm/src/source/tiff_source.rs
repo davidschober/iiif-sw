@@ -5,17 +5,18 @@
 //! HTTP Range requests. The pyramid level closest to (but not smaller than) the
 //! requested resolution is used, exactly like a server-side IIIF implementation.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use image::RgbaImage;
 use iiif_core::Rect;
+use image::RgbaImage;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult};
 use tiff::tags::Tag;
 use tiff::{ColorType, TiffError};
 
 use crate::error::{Error, Result};
 use crate::source::resize_to;
+use crate::source::tiles::{Placed, TileCache, blit, cmyk_to_rgb, level_rect};
 use crate::store::{NEED_DATA, SharedStore, StoreReader};
 
 const CHUNK_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -49,9 +50,8 @@ pub struct TiffSource {
     store: SharedStore,
     levels: Vec<Level>,
     decoders: HashMap<usize, Decoder<StoreReader>>,
-    cache: HashMap<(usize, u32), Rc<Chunk>>,
-    cache_order: VecDeque<(usize, u32)>,
-    cache_bytes: usize,
+    /// Decoded chunks keyed by (level, chunk index).
+    cache: TileCache<(usize, u32), Chunk>,
     has_alpha: bool,
     /// Per IFD: whether 3-channel JPEG data is YCbCr (true) or RGB (false).
     jpeg_ycbcr: HashMap<usize, bool>,
@@ -97,9 +97,7 @@ impl TiffSource {
             store,
             levels,
             decoders: HashMap::new(),
-            cache: HashMap::new(),
-            cache_order: VecDeque::new(),
-            cache_bytes: 0,
+            cache: TileCache::new(CHUNK_CACHE_BYTES),
             has_alpha,
             jpeg_ycbcr: HashMap::new(),
         })
@@ -206,7 +204,8 @@ impl TiffSource {
     pub fn render(&mut self, region: Rect, out_w: u32, out_h: u32) -> Result<RgbaImage> {
         let (fw, fh) = self.dimensions();
         let want = (region.w as f64 / out_w as f64).min(region.h as f64 / out_h as f64);
-        // Smallest level that still has at least the requested resolution.
+        // Smallest level that still has at least the requested resolution. Pyramid
+        // levels have arbitrary sizes, so compare real scales (1% slack for rounding).
         let mut li = 0;
         for (i, l) in self.levels.iter().enumerate() {
             let s = fw as f64 / l.width as f64;
@@ -217,10 +216,8 @@ impl TiffSource {
         let level = self.levels[li].clone();
         let sx = level.width as f64 / fw as f64;
         let sy = level.height as f64 / fh as f64;
-        let x0 = ((region.x as f64 * sx).floor() as u32).min(level.width - 1);
-        let y0 = ((region.y as f64 * sy).floor() as u32).min(level.height - 1);
-        let x1 = (((region.x + region.w) as f64 * sx).ceil() as u32).clamp(x0 + 1, level.width);
-        let y1 = (((region.y + region.h) as f64 * sy).ceil() as u32).clamp(y0 + 1, level.height);
+        let r = level_rect(region, sx, sy, level.width, level.height);
+        let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
 
         let cx0 = x0 / level.chunk_w;
         let cx1 = (x1 - 1) / level.chunk_w;
@@ -234,7 +231,7 @@ impl TiffSource {
             for cy in cy0..=cy1 {
                 for cx in cx0..=cx1 {
                     let idx = cy * level.across + cx;
-                    if self.cache.contains_key(&(li, idx)) {
+                    if self.cache.contains(&(li, idx)) {
                         continue;
                     }
                     if let (Some(&o), Some(&c)) = (level.offsets.get(idx as usize), level.counts.get(idx as usize)) {
@@ -248,30 +245,13 @@ impl TiffSource {
         }
 
         // Pass 2: decode and composite.
-        let rw = x1 - x0;
-        let rh = y1 - y0;
-        let mut out = RgbaImage::new(rw, rh);
-        let out_stride = rw as usize * 4;
+        let mut out = RgbaImage::new(r.w, r.h);
         for cy in cy0..=cy1 {
             for cx in cx0..=cx1 {
-                let idx = cy * level.across + cx;
-                let chunk = self.chunk(li, &level, idx)?;
-                let ox = cx * level.chunk_w;
-                let oy = cy * level.chunk_h;
-                let ix0 = x0.max(ox);
-                let ix1 = x1.min(ox + chunk.stride.min(level.width - ox));
-                let iy0 = y0.max(oy);
-                let iy1 = y1.min(oy + chunk.rows);
-                if ix0 >= ix1 || iy0 >= iy1 {
-                    continue;
-                }
-                let n = (ix1 - ix0) as usize * 4;
-                let dst = out.as_mut();
-                for y in iy0..iy1 {
-                    let s = ((y - oy) as usize * chunk.stride as usize + (ix0 - ox) as usize) * 4;
-                    let d = (y - y0) as usize * out_stride + (ix0 - x0) as usize * 4;
-                    dst[d..d + n].copy_from_slice(&chunk.rgba[s..s + n]);
-                }
+                let chunk = self.chunk(li, &level, cy * level.across + cx)?;
+                let (x, y) = (cx * level.chunk_w, cy * level.chunk_h);
+                let w = chunk.stride.min(level.width - x);
+                blit(&mut out, (x0, y0), &Placed { rgba: &chunk.rgba, stride: chunk.stride, x, y, w, h: chunk.rows });
             }
         }
         Ok(resize_to(out, out_w, out_h))
@@ -290,7 +270,7 @@ impl TiffSource {
 
     fn chunk(&mut self, li: usize, level: &Level, idx: u32) -> Result<Rc<Chunk>> {
         if let Some(c) = self.cache.get(&(li, idx)) {
-            return Ok(c.clone());
+            return Ok(c);
         }
         let store = self.store.clone();
         let decoded = (|| {
@@ -316,21 +296,9 @@ impl TiffSource {
             ColorType::YCbCr(_) => true,
             _ => false,
         };
-        let chunk = Rc::new(to_rgba(data, level, dw, dh, ycbcr)?);
-        self.cache_bytes += chunk.rgba.len();
-        self.cache.insert((li, idx), chunk.clone());
-        self.cache_order.push_back((li, idx));
-        while self.cache_bytes > CHUNK_CACHE_BYTES {
-            match self.cache_order.pop_front() {
-                Some(k) => {
-                    if let Some(c) = self.cache.remove(&k) {
-                        self.cache_bytes -= c.rgba.len();
-                    }
-                }
-                None => break,
-            }
-        }
-        Ok(chunk)
+        let chunk = to_rgba(data, level, dw, dh, ycbcr)?;
+        let bytes = chunk.rgba.len();
+        Ok(self.cache.insert((li, idx), chunk, bytes))
     }
 }
 
@@ -488,10 +456,8 @@ fn to_rgba(data: DecodingResult, level: &Level, dw: u32, dh: u32, ycbcr: bool) -
         ColorType::RGBA(_) => rgba.copy_from_slice(&samples[..px * 4]),
         ColorType::CMYK(_) => {
             for i in 0..px {
-                let k = 255 - samples[i * 4 + 3] as u32;
-                for c in 0..3 {
-                    rgba[i * 4 + c] = ((255 - samples[i * 4 + c] as u32) * k / 255) as u8;
-                }
+                let s = &samples[i * 4..i * 4 + 4];
+                rgba[i * 4..i * 4 + 3].copy_from_slice(&cmyk_to_rgb(s[0], s[1], s[2], s[3]));
                 rgba[i * 4 + 3] = 255;
             }
         }

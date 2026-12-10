@@ -11,7 +11,7 @@
 //! satisfies a request. It is the fallback for codestreams the index can't
 //! handle (PPM headers, subsampled components...).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use hayro_jpeg2000::{ColorSpace, DecodeSettings, DecoderContext, Image};
@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::source::j2k::{self, Index, IndexKind};
 use crate::source::raster::Raster;
 use crate::source::resize_to;
+use crate::source::tiles::{Placed, TileCache, blit, cmyk_to_rgb};
 use crate::store::SharedStore;
 
 /// Decoded JP2 tiles kept per source.
@@ -65,12 +66,8 @@ fn decode_rgba(data: &[u8], r: u32, full_w: u32, full_h: u32) -> Result<(RgbaIma
         let a = if alpha { s[channels] } else { 255 };
         let (r_, g, b) = match (&color, channels) {
             (ColorSpace::CMYK, _) | (_, 4) if channels >= 4 => {
-                let k = 255 - s[3] as u32;
-                (
-                    ((255 - s[0] as u32) * k / 255) as u8,
-                    ((255 - s[1] as u32) * k / 255) as u8,
-                    ((255 - s[2] as u32) * k / 255) as u8,
-                )
+                let [r_, g, b] = cmyk_to_rgb(s[0], s[1], s[2], s[3]);
+                (r_, g, b)
             }
             (_, c) if c >= 3 => (s[0], s[1], s[2]),
             _ => (s[0], s[0], s[0]),
@@ -91,9 +88,8 @@ pub struct Jp2Tiled {
     ix: Index,
     has_alpha: bool,
     max_pixels: u64,
-    cache: HashMap<(u32, u32), Rc<RgbaImage>>,
-    order: VecDeque<(u32, u32)>,
-    cache_bytes: usize,
+    /// Decoded tiles keyed by (tile, reduction).
+    cache: TileCache<(u32, u32), RgbaImage>,
 }
 
 impl Jp2Tiled {
@@ -102,15 +98,7 @@ impl Jp2Tiled {
     pub fn open(store: SharedStore, max_pixels: u64) -> Result<Self> {
         let full = store.borrow().is_full();
         let ix = j2k::index(&mut store.borrow_mut(), full)?;
-        Ok(Self {
-            store,
-            ix,
-            has_alpha: false,
-            max_pixels,
-            cache: HashMap::new(),
-            order: VecDeque::new(),
-            cache_bytes: 0,
-        })
+        Ok(Self { store, ix, has_alpha: false, max_pixels, cache: TileCache::new(TILE_CACHE_BYTES) })
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -136,7 +124,7 @@ impl Jp2Tiled {
 
     fn tile(&mut self, t: u32, r: u32) -> Result<Rc<RgbaImage>> {
         if let Some(img) = self.cache.get(&(t, r)) {
-            return Ok(img.clone());
+            return Ok(img);
         }
         let parts: Vec<Vec<u8>> = {
             let mut st = self.store.borrow_mut();
@@ -156,18 +144,8 @@ impl Jp2Tiled {
         if img.dimensions() != want {
             img = resize_to(img, want.0.max(1), want.1.max(1));
         }
-        let img = Rc::new(img);
-        self.cache_bytes += img.as_raw().len();
-        self.cache.insert((t, r), img.clone());
-        self.order.push_back((t, r));
-        while self.cache_bytes > TILE_CACHE_BYTES && self.order.len() > 1 {
-            if let Some(k) = self.order.pop_front() {
-                if let Some(old) = self.cache.remove(&k) {
-                    self.cache_bytes -= old.as_raw().len();
-                }
-            }
-        }
-        Ok(img)
+        let bytes = img.as_raw().len();
+        Ok(self.cache.insert((t, r), img, bytes))
     }
 
     pub fn render(&mut self, region: Rect, out_w: u32, out_h: u32) -> Result<RgbaImage> {
@@ -208,7 +186,7 @@ impl Jp2Tiled {
         {
             let mut st = self.store.borrow_mut();
             for &t in &tiles {
-                if self.cache.contains_key(&(t, r)) {
+                if self.cache.contains(&(t, r)) {
                     continue;
                 }
                 for &(o, l) in self.ix.parts_for(t, r) {
@@ -225,23 +203,9 @@ impl Jp2Tiled {
         for &t in &tiles {
             let img = self.tile(t, r)?;
             let (x0, y0, _, _) = siz.tile_rect(t);
-            let (ox, oy) = (down(x0, r), down(y0, r));
-            let (iw, ih) = img.dimensions();
-            let sx0 = cx0.max(ox);
-            let sy0 = cy0.max(oy);
-            let sx1 = cx1.min(ox + iw);
-            let sy1 = cy1.min(oy + ih);
-            if sx0 >= sx1 || sy0 >= sy1 {
-                continue;
-            }
-            let row = ((sx1 - sx0) * 4) as usize;
-            let src = img.as_raw();
-            let dst: &mut [u8] = &mut canvas;
-            for y in sy0..sy1 {
-                let s = (((y - oy) * iw + (sx0 - ox)) * 4) as usize;
-                let d = (((y - cy0) * cw + (sx0 - cx0)) * 4) as usize;
-                dst[d..d + row].copy_from_slice(&src[s..s + row]);
-            }
+            let (w, h) = img.dimensions();
+            let placed = Placed { rgba: img.as_raw(), stride: w, x: down(x0, r), y: down(y0, r), w, h };
+            blit(&mut canvas, (cx0, cy0), &placed);
         }
         Ok(resize_to(canvas, out_w, out_h))
     }
