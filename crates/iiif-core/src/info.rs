@@ -87,6 +87,9 @@ pub struct ImageInfo {
     pub service: Vec<SourceService>,
 }
 
+/// `sizes` lists the pyramid levels up to this many pixels on a side.
+const MAX_LISTED_SIZE: u32 = 2048;
+
 impl ImageInfo {
     pub fn new(id: String, width: u32, height: u32) -> Self {
         Self::with_tile_size(id, width, height, DEFAULT_TILE_SIZE)
@@ -94,11 +97,11 @@ impl ImageInfo {
 
     pub fn with_tile_size(id: String, width: u32, height: u32, tile: u32) -> Self {
         // Scale factors until the whole image fits in a single tile.
-        let mut scale_factors = vec![1u32];
-        while width.div_ceil(*scale_factors.last().unwrap()) > tile
-            || height.div_ceil(*scale_factors.last().unwrap()) > tile
-        {
-            scale_factors.push(scale_factors.last().unwrap() * 2);
+        let mut sf = 1u32;
+        let mut scale_factors = vec![sf];
+        while width.div_ceil(sf) > tile || height.div_ceil(sf) > tile {
+            sf *= 2;
+            scale_factors.push(sf);
         }
         // Pre-sized thumbnails: every scale factor that yields an image <= 2048px wide.
         let mut sizes: Vec<SizeEntry> = scale_factors
@@ -108,7 +111,7 @@ impl ImageInfo {
                 width: width.div_ceil(*sf),
                 height: height.div_ceil(*sf),
             })
-            .filter(|s| s.width <= 2048 && s.height <= 2048)
+            .filter(|s| s.width <= MAX_LISTED_SIZE && s.height <= MAX_LISTED_SIZE)
             .collect();
         if sizes.is_empty() {
             sizes.push(SizeEntry { width, height });
@@ -135,9 +138,7 @@ impl ImageInfo {
             service: Vec::new(),
         }
     }
-}
 
-impl ImageInfo {
     /// Advertise the raw source file as a source image service, for
     /// client-side rendering (docs/source-service.md).
     pub fn with_source(mut self, url: String, format: &str) -> Self {

@@ -48,6 +48,13 @@ pub struct Limits {
     pub max_area: Option<u64>,
 }
 
+impl Limits {
+    /// `maxHeight`, which defaults to `maxWidth` when only that is set (Image API 3, 5.3).
+    fn height_limit(&self) -> Option<u32> {
+        self.max_height.or(self.max_width)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanError {
     BadRequest(String),
@@ -130,7 +137,7 @@ fn resolve_size(size: &Size, rw: u32, rh: u32, limits: Limits) -> Result<(u32, u
     let (w, h) = match *inner {
         Size::Max => {
             let (w, h) = if upscale { fit_limits(rw, rh, limits, true) } else { (rw, rh) };
-            fit_within(w, h, limits)
+            fit_limits(w, h, limits, false)
         }
         Size::Width(w) => (w, round(fh * w as f64 / fw)),
         Size::Height(h) => (round(fw * h as f64 / fh), h),
@@ -161,7 +168,7 @@ fn resolve_size(size: &Size, rw: u32, rh: u32, limits: Limits) -> Result<(u32, u
             return Err(bad(format!("Width {w} exceeds maxWidth {mw}")));
         }
     }
-    if let Some(mh) = limits.max_height.or(limits.max_width) {
+    if let Some(mh) = limits.height_limit() {
         if h > mh {
             return Err(bad(format!("Height {h} exceeds maxHeight {mh}")));
         }
@@ -174,17 +181,14 @@ fn resolve_size(size: &Size, rw: u32, rh: u32, limits: Limits) -> Result<(u32, u
     Ok((w, h))
 }
 
-/// Scale (w,h) down, preserving aspect ratio, until it satisfies the limits.
-fn fit_within(w: u32, h: u32, limits: Limits) -> (u32, u32) {
-    fit_limits(w, h, limits, false)
-}
-
+/// Scale (w,h), preserving aspect ratio, to satisfy the limits: down only, or
+/// with `grow` as large as they allow (`^max`).
 fn fit_limits(w: u32, h: u32, limits: Limits, grow: bool) -> (u32, u32) {
     let mut s: f64 = if grow { f64::INFINITY } else { 1.0 };
     if let Some(mw) = limits.max_width {
         s = s.min(mw as f64 / w as f64);
     }
-    if let Some(mh) = limits.max_height.or(limits.max_width) {
+    if let Some(mh) = limits.height_limit() {
         s = s.min(mh as f64 / h as f64);
     }
     if let Some(ma) = limits.max_area {

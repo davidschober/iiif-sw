@@ -19,14 +19,16 @@ use iiif_core::Rect;
 use image::RgbaImage;
 
 use crate::error::{Error, Result};
-use crate::source::j2k::{self, Index, IndexKind};
+use crate::source::j2k::{self, Index};
 use crate::source::raster::Raster;
 use crate::source::resize_to;
 use crate::source::tiles::{Placed, TileCache, blit, cmyk_to_rgb};
-use crate::store::SharedStore;
+use crate::store::{self, SharedStore, Store};
 
 /// Decoded JP2 tiles kept per source.
 const TILE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// More resolution levels than a codestream can have (COD allows 32).
+const MAX_REDUCTION: u32 = 31;
 
 fn jerr(e: impl std::fmt::Debug) -> Error {
     Error::Decode(format!("JPEG2000: {e:?}"))
@@ -37,7 +39,7 @@ fn jerr(e: impl std::fmt::Debug) -> Error {
 /// up, so a 188 px thumbnail of a 3000 px image is level 4 (ceil(3000/16) = 188).
 fn reduction(region: Rect, out_w: u32, out_h: u32, max: u32) -> u32 {
     let mut r = 0;
-    while r < max.min(31) && down(region.w, r + 1) >= out_w && down(region.h, r + 1) >= out_h {
+    while r < max.min(MAX_REDUCTION) && down(region.w, r + 1) >= out_w && down(region.h, r + 1) >= out_h {
         r += 1;
     }
     r
@@ -83,6 +85,58 @@ fn down(v: u32, r: u32) -> u32 {
     ((v as u64 + (1u64 << r) - 1) >> r) as u32
 }
 
+/// A JPEG 2000 source: tile by tile when the codestream can be indexed, else whole.
+pub enum Jp2 {
+    Tiled(Jp2Tiled),
+    Whole(Jp2Source),
+}
+
+impl Jp2 {
+    /// Open a complete in-memory file.
+    pub fn from_bytes(data: Vec<u8>, max_pixels: u64) -> Result<Self> {
+        let shared = store::shared(Store::Full(data));
+        match Jp2Tiled::open(shared.clone(), max_pixels) {
+            Ok(t) => Ok(Jp2::Tiled(t)),
+            Err(_) => Ok(Jp2::Whole(Jp2Source::open(store::into_bytes(shared)?, max_pixels)?)),
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Jp2::Tiled(j) => j.dimensions(),
+            Jp2::Whole(j) => j.dimensions(),
+        }
+    }
+
+    pub fn has_alpha(&self) -> bool {
+        match self {
+            Jp2::Tiled(j) => j.has_alpha(),
+            Jp2::Whole(j) => j.has_alpha(),
+        }
+    }
+
+    pub fn levels(&self) -> usize {
+        match self {
+            Jp2::Tiled(j) => j.levels(),
+            Jp2::Whole(_) => 1,
+        }
+    }
+
+    pub fn set_max_pixels(&mut self, max: u64) {
+        match self {
+            Jp2::Tiled(j) => j.max_pixels = max,
+            Jp2::Whole(j) => j.max_pixels = max,
+        }
+    }
+
+    pub fn render(&mut self, region: Rect, out_w: u32, out_h: u32) -> Result<RgbaImage> {
+        match self {
+            Jp2::Tiled(j) => j.render(region, out_w, out_h),
+            Jp2::Whole(j) => j.render(region, out_w, out_h),
+        }
+    }
+}
+
 pub struct Jp2Tiled {
     store: SharedStore,
     ix: Index,
@@ -112,14 +166,6 @@ impl Jp2Tiled {
 
     pub fn levels(&self) -> usize {
         self.ix.levels as usize + 1
-    }
-
-    pub fn index_kind(&self) -> IndexKind {
-        self.ix.kind
-    }
-
-    pub fn set_max_pixels(&mut self, max: u64) {
-        self.max_pixels = max;
     }
 
     /// Each tile is decoded whole (palette images at full resolution), so each must fit the budget.
@@ -231,12 +277,8 @@ impl Jp2Source {
         self.has_alpha
     }
 
-    pub fn set_max_pixels(&mut self, max: u64) {
-        self.max_pixels = max;
-    }
-
     pub fn render(&mut self, region: Rect, out_w: u32, out_h: u32) -> Result<RgbaImage> {
-        let r = reduction(region, out_w, out_h, 31);
+        let r = reduction(region, out_w, out_h, MAX_REDUCTION);
 
         // Reuse an already-decoded raster with at least the needed resolution.
         if let Some(best) = self.rasters.keys().copied().filter(|k| *k <= r).max() {

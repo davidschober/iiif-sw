@@ -229,6 +229,18 @@ pub fn is_miss(e: &io::Error) -> bool {
 
 pub type SharedStore = Rc<RefCell<Store>>;
 
+pub fn shared(store: Store) -> SharedStore {
+    Rc::new(RefCell::new(store))
+}
+
+/// The bytes of a `Full` store nothing else holds any more.
+pub fn into_bytes(store: SharedStore) -> crate::error::Result<Vec<u8>> {
+    match Rc::try_unwrap(store).map(RefCell::into_inner) {
+        Ok(Store::Full(data)) => Ok(data),
+        _ => Err(Error::Decode("store is still shared, or not in memory".into())),
+    }
+}
+
 /// `Read + Seek` view over a [`SharedStore`].
 pub struct StoreReader {
     store: SharedStore,

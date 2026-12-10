@@ -12,7 +12,7 @@ use iiif_core::Rect;
 use image::{ImageReader, RgbaImage, imageops};
 
 use crate::error::{Error, Result};
-use crate::store::SharedStore;
+use crate::store::{self, SharedStore, Store};
 use raster::Raster;
 use tiff_source::TiffSource;
 
@@ -42,6 +42,12 @@ impl Kind {
             Kind::Pdf => "pdf",
             Kind::Unknown => "unknown",
         }
+    }
+
+    /// The kind `name()` returns `s` for.
+    pub fn from_name(s: &str) -> Option<Kind> {
+        use Kind::*;
+        [Tiff, Jpeg, Png, Webp, Gif, Bmp, Jp2, Pdf, Unknown].into_iter().find(|k| k.name() == s)
     }
 
     /// Can this module decode the format at all?
@@ -89,35 +95,16 @@ pub enum Source {
     },
     Tiff(TiffSource),
     #[cfg(feature = "jp2")]
-    Jp2Tiled(jp2::Jp2Tiled),
-    #[cfg(feature = "jp2")]
-    Jp2(jp2::Jp2Source),
+    Jp2(jp2::Jp2),
 }
 
 impl Source {
     /// Open from a complete in-memory file.
     pub fn from_bytes(data: Vec<u8>, max_pixels: u64) -> Result<Self> {
-        let kind = sniff(&data);
-        match kind {
-            Kind::Tiff => {
-                let store = std::rc::Rc::new(std::cell::RefCell::new(crate::store::Store::Full(data)));
-                Ok(Source::Tiff(TiffSource::open(store)?))
-            }
+        match sniff(&data) {
+            Kind::Tiff => Ok(Source::Tiff(TiffSource::open(store::shared(Store::Full(data)))?)),
             #[cfg(feature = "jp2")]
-            Kind::Jp2 => {
-                // Tile by tile when the codestream can be indexed; else the whole image.
-                let store = std::rc::Rc::new(std::cell::RefCell::new(crate::store::Store::Full(data)));
-                match jp2::Jp2Tiled::open(store.clone(), max_pixels) {
-                    Ok(t) => Ok(Source::Jp2Tiled(t)),
-                    Err(_) => {
-                        let data = match std::rc::Rc::try_unwrap(store).map(|c| c.into_inner()) {
-                            Ok(crate::store::Store::Full(d)) => d,
-                            _ => return Err(Error::Decode("JPEG2000: store".into())),
-                        };
-                        Ok(Source::Jp2(jp2::Jp2Source::open(data, max_pixels)?))
-                    }
-                }
-            }
+            Kind::Jp2 => Ok(Source::Jp2(jp2::Jp2::from_bytes(data, max_pixels)?)),
             k if k.decodable() => {
                 let reader = ImageReader::new(Cursor::new(&data))
                     .with_guessed_format()
@@ -144,7 +131,7 @@ impl Source {
         match sniff(&head) {
             #[cfg(feature = "jp2")]
             Kind::Jp2 => match jp2::Jp2Tiled::open(store, _max_pixels) {
-                Ok(t) => Ok(Source::Jp2Tiled(t)),
+                Ok(t) => Ok(Source::Jp2(jp2::Jp2::Tiled(t))),
                 Err(e @ (Error::NeedData { .. } | Error::Whole(_))) => Err(e),
                 Err(e) => Err(Error::Whole(e.to_string())),
             },
@@ -157,8 +144,6 @@ impl Source {
             Source::Raster { raster, .. } => raster.full_dimensions(),
             Source::Tiff(t) => t.dimensions(),
             #[cfg(feature = "jp2")]
-            Source::Jp2Tiled(j) => j.dimensions(),
-            #[cfg(feature = "jp2")]
             Source::Jp2(j) => j.dimensions(),
         }
     }
@@ -168,18 +153,17 @@ impl Source {
             Source::Raster { has_alpha, .. } => *has_alpha,
             Source::Tiff(t) => t.has_alpha(),
             #[cfg(feature = "jp2")]
-            Source::Jp2Tiled(j) => j.has_alpha(),
-            #[cfg(feature = "jp2")]
             Source::Jp2(j) => j.has_alpha(),
         }
     }
 
+    /// `raster`, `tiff` or `jp2`.
     pub fn kind(&self) -> &'static str {
         match self {
             Source::Raster { .. } => "raster",
             Source::Tiff(_) => "tiff",
             #[cfg(feature = "jp2")]
-            Source::Jp2Tiled(_) | Source::Jp2(_) => "jp2",
+            Source::Jp2(_) => "jp2",
         }
     }
 
@@ -189,26 +173,26 @@ impl Source {
         match self {
             Source::Tiff(_) => "tiled",
             #[cfg(feature = "jp2")]
-            Source::Jp2Tiled(_) => "tiled",
+            Source::Jp2(jp2::Jp2::Tiled(_)) => "tiled",
             _ => "whole",
         }
     }
 
+    /// Pyramid levels (TIFF) or resolution levels (tiled JP2); 1 for a whole image.
     pub fn levels(&self) -> usize {
         match self {
             Source::Tiff(t) => t.level_count(),
             #[cfg(feature = "jp2")]
-            Source::Jp2Tiled(j) => j.levels(),
+            Source::Jp2(j) => j.levels(),
             _ => 1,
         }
     }
 
+    /// Only JPEG 2000 decodes at a size chosen per request, so only it has a budget to change.
     pub fn set_max_pixels(&mut self, _max: u64) {
         #[cfg(feature = "jp2")]
-        match self {
-            Source::Jp2(j) => j.set_max_pixels(_max),
-            Source::Jp2Tiled(j) => j.set_max_pixels(_max),
-            _ => {}
+        if let Source::Jp2(j) = self {
+            j.set_max_pixels(_max);
         }
     }
 
@@ -217,8 +201,6 @@ impl Source {
         match self {
             Source::Raster { raster, .. } => raster.render(region, out_w, out_h),
             Source::Tiff(t) => t.render(region, out_w, out_h),
-            #[cfg(feature = "jp2")]
-            Source::Jp2Tiled(j) => j.render(region, out_w, out_h),
             #[cfg(feature = "jp2")]
             Source::Jp2(j) => j.render(region, out_w, out_h),
         }
