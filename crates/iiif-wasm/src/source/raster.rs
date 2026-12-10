@@ -6,6 +6,7 @@ use image::{RgbaImage, imageops};
 
 use crate::error::Result;
 use crate::source::resize_to;
+use crate::source::tiles::level_rect;
 
 pub struct Raster {
     levels: Vec<RgbaImage>,
@@ -54,19 +55,16 @@ impl Raster {
         let base_scale = self.base_scale;
         let want = (region.w as f64 / out_w as f64).min(region.h as f64 / out_h as f64);
         let rel = (want / base_scale).max(1.0);
+        // Levels are exact halvings, so the right one is floor(log2(scale)).
         let k = rel.log2().floor().max(0.0) as usize;
         self.level(k);
         let k = k.min(self.levels.len() - 1);
         let lvl = &self.levels[k];
         let (lw, lh) = lvl.dimensions();
         // Level pixel i covers source pixels [i * s, (i + 1) * s) (halving rounds up).
-        let sx = 1.0 / (base_scale * (1u64 << k) as f64);
-        let sy = sx;
-        let x0 = ((region.x as f64 * sx).floor() as u32).min(lw - 1);
-        let y0 = ((region.y as f64 * sy).floor() as u32).min(lh - 1);
-        let x1 = (((region.x + region.w) as f64 * sx).ceil() as u32).clamp(x0 + 1, lw);
-        let y1 = (((region.y + region.h) as f64 * sy).ceil() as u32).clamp(y0 + 1, lh);
-        let crop = imageops::crop_imm(lvl, x0, y0, x1 - x0, y1 - y0).to_image();
+        let s = 1.0 / (base_scale * (1u64 << k) as f64);
+        let r = level_rect(region, s, s, lw, lh);
+        let crop = imageops::crop_imm(lvl, r.x, r.y, r.w, r.h).to_image();
         Ok(resize_to(crop, out_w, out_h))
     }
 }

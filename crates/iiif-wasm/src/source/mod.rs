@@ -4,6 +4,7 @@ pub mod j2k;
 pub mod jp2;
 pub mod raster;
 pub mod tiff_source;
+pub mod tiles;
 
 use std::io::Cursor;
 
