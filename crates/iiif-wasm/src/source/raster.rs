@@ -32,10 +32,6 @@ impl Raster {
         (self.full_w, self.full_h)
     }
 
-    pub fn bytes(&self) -> usize {
-        self.levels.iter().map(|l| l.as_raw().len()).sum()
-    }
-
     fn level(&mut self, k: usize) -> &RgbaImage {
         while self.levels.len() <= k {
             let prev = self.levels.last().unwrap();
@@ -70,7 +66,7 @@ impl Raster {
 }
 
 /// 2x2 box-filter downsample.
-pub fn halve(src: &RgbaImage) -> RgbaImage {
+fn halve(src: &RgbaImage) -> RgbaImage {
     let (w, h) = src.dimensions();
     let nw = w.div_ceil(2).max(1);
     let nh = h.div_ceil(2).max(1);

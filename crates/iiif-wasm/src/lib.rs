@@ -13,18 +13,47 @@ pub mod render;
 pub mod source;
 pub mod store;
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use iiif_core::{ImageInfo, Limits, parse_image_params, plan};
 use wasm_bindgen::prelude::*;
 
 use error::Error;
-use source::{Source, sniff};
+use source::{Kind, Source, sniff};
 use store::{SharedStore, Store};
 
 pub const DEFAULT_MAX_PIXELS: u64 = 40_000_000;
+/// Invalid parameter strings remembered per source.
+const BAD_REQUEST_CACHE: usize = 256;
+
+/// The `maxPixels` argument, or the default.
+fn pixel_budget(max_pixels: Option<f64>) -> u64 {
+    max_pixels.map_or(DEFAULT_MAX_PIXELS, |v| v as u64)
+}
+
+/// What an `Outcome` means for the caller (see [`Outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Ok,
+    Need,
+    Whole,
+    Fallback,
+    BadRequest,
+    Error,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Need => "need",
+            Status::Whole => "whole",
+            Status::Fallback => "fallback",
+            Status::BadRequest => "bad_request",
+            Status::Error => "error",
+        }
+    }
+}
 
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -41,13 +70,13 @@ pub fn sniff_format(header: &[u8]) -> String {
 /// Whether the module can decode a format returned by `sniffFormat`.
 #[wasm_bindgen(js_name = canDecode)]
 pub fn can_decode(kind: &str) -> bool {
-    matches!(kind, "tiff" | "jpeg" | "png" | "webp" | "gif" | "bmp") || (kind == "jp2" && cfg!(feature = "jp2"))
+    Kind::from_name(kind).is_some_and(|k| k.decodable())
 }
 
 /// Whether a format supports incremental loading via HTTP Range requests.
 #[wasm_bindgen(js_name = supportsRanges)]
 pub fn supports_ranges(kind: &str) -> bool {
-    kind == "tiff" || (kind == "jp2" && cfg!(feature = "jp2"))
+    Kind::from_name(kind).is_some_and(|k| k.ranged())
 }
 
 /// Result of `open()` / `render()`.
@@ -62,7 +91,7 @@ pub fn supports_ranges(kind: &str) -> bool {
 /// - `"error"`: decoding failed
 #[wasm_bindgen]
 pub struct Outcome {
-    status: String,
+    status: Status,
     message: String,
     ranges: Vec<f64>,
     bytes: Vec<u8>,
@@ -75,7 +104,7 @@ pub struct Outcome {
 impl Outcome {
     #[wasm_bindgen(getter)]
     pub fn status(&self) -> String {
-        self.status.clone()
+        self.status.as_str().into()
     }
     #[wasm_bindgen(getter)]
     pub fn message(&self) -> String {
@@ -108,7 +137,7 @@ impl Outcome {
 impl Outcome {
     fn ok(bytes: Vec<u8>, content_type: &str, width: u32, height: u32) -> Self {
         Self {
-            status: "ok".into(),
+            status: Status::Ok,
             message: String::new(),
             ranges: vec![],
             bytes,
@@ -127,14 +156,14 @@ impl Outcome {
         let (status, message) = match e {
             Error::NeedData { ranges: r } => {
                 ranges = r.iter().flat_map(|&(a, b)| [a as f64, b as f64]).collect();
-                ("need", format!("need {} range(s)", r.len()))
+                (Status::Need, format!("need {} range(s)", r.len()))
             }
-            Error::Whole(m) => ("whole", m),
-            Error::Fallback(m) => ("fallback", m),
-            Error::BadRequest(m) => ("bad_request", m),
-            Error::Decode(m) => ("error", m),
+            Error::Whole(m) => (Status::Whole, m),
+            Error::Fallback(m) => (Status::Fallback, m),
+            Error::BadRequest(m) => (Status::BadRequest, m),
+            Error::Decode(m) => (Status::Error, m),
         };
-        Self { status: status.into(), message, ranges, bytes: vec![], content_type: String::new(), width: 0, height: 0 }
+        Self { status, message, ranges, bytes: vec![], content_type: String::new(), width: 0, height: 0 }
     }
 }
 
@@ -155,7 +184,7 @@ impl IiifSource {
     /// Throws if the format isn't supported or the image exceeds `maxPixels`.
     #[wasm_bindgen(js_name = fromBytes)]
     pub fn from_bytes(bytes: Vec<u8>, max_pixels: Option<f64>) -> Result<IiifSource, JsError> {
-        let max_pixels = max_pixels.map(|v| v as u64).unwrap_or(DEFAULT_MAX_PIXELS);
+        let max_pixels = pixel_budget(max_pixels);
         let source = Source::from_bytes(bytes, max_pixels).map_err(|e| JsError::new(&e.to_string()))?;
         Ok(IiifSource { store: None, source: Some(source), max_pixels, bad: HashMap::new() })
     }
@@ -165,13 +194,8 @@ impl IiifSource {
     /// then call `open()` until it is "ok" (or "whole", for a JP2 to download whole).
     #[wasm_bindgen(js_name = ranged)]
     pub fn ranged(total_len: f64, max_pixels: Option<f64>) -> IiifSource {
-        let store = Rc::new(RefCell::new(Store::sparse(total_len as u64)));
-        IiifSource {
-            store: Some(store),
-            source: None,
-            max_pixels: max_pixels.map(|v| v as u64).unwrap_or(DEFAULT_MAX_PIXELS),
-            bad: HashMap::new(),
-        }
+        let store = store::shared(Store::sparse(total_len as u64));
+        IiifSource { store: Some(store), source: None, max_pixels: pixel_budget(max_pixels), bad: HashMap::new() }
     }
 
     /// Add bytes beginning at any byte offset (answers `Outcome.ranges`).
@@ -214,7 +238,7 @@ impl IiifSource {
         self.source.as_ref().map(|s| s.dimensions().1).unwrap_or(0)
     }
 
-    /// `raster`, `tiff` or `jp2`.
+    /// `raster`, `tiff` or `jp2`; `pending` before `open()`.
     #[wasm_bindgen(getter)]
     pub fn kind(&self) -> String {
         self.source.as_ref().map(|s| s.kind()).unwrap_or("pending").to_string()
@@ -226,7 +250,8 @@ impl IiifSource {
         self.source.as_ref().map(|s| s.mode()).unwrap_or("pending").to_string()
     }
 
-    /// Number of pyramid levels (TIFF), resolution levels (tiled JP2), or 1.
+    /// Number of pyramid levels (TIFF), resolution levels (tiled JP2), or 1;
+    /// 0 before `open()`.
     #[wasm_bindgen(getter)]
     pub fn levels(&self) -> u32 {
         self.source.as_ref().map(|s| s.levels() as u32).unwrap_or(0)
@@ -244,7 +269,7 @@ impl IiifSource {
     #[wasm_bindgen(js_name = infoJson)]
     pub fn info_json(&self, id: &str) -> String {
         let (w, h) = self.source.as_ref().map(|s| s.dimensions()).unwrap_or((0, 0));
-        serde_json_lite(&ImageInfo::new(id.to_string(), w, h))
+        serde_json::to_string(&ImageInfo::new(id.to_string(), w, h)).expect("ImageInfo serialises")
     }
 
     /// Render `{region}/{size}/{rotation}/{quality}.{format}`.
@@ -254,9 +279,10 @@ impl IiifSource {
         }
         let out = self.render_inner(params);
         if let Err(Error::BadRequest(m)) = &out {
-            if self.bad.len() < 256 {
-                self.bad.insert(params.to_string(), m.clone());
+            if self.bad.len() >= BAD_REQUEST_CACHE {
+                self.bad.clear(); // bounded and simple: start over
             }
+            self.bad.insert(params.to_string(), m.clone());
         }
         match out {
             Ok(o) => o,
@@ -271,7 +297,7 @@ impl IiifSource {
         let req = parse_image_params(params).map_err(|e| Error::BadRequest(e.to_string()))?.request(String::new());
         if self.source.is_none() {
             let o = self.open();
-            if o.status != "ok" {
+            if o.status != Status::Ok {
                 return Ok(o);
             }
         }
@@ -286,49 +312,4 @@ impl IiifSource {
         let out = render::finish(region_img, &p, has_alpha)?;
         Ok(Outcome::ok(out.bytes, p.format.mime(), out.width, out.height))
     }
-}
-
-/// Minimal JSON serialisation for `ImageInfo` without pulling serde_json into
-/// the wasm binary.
-fn serde_json_lite(info: &ImageInfo) -> String {
-    fn esc(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    }
-    fn strs(v: &[String]) -> String {
-        v.iter().map(|s| format!("\"{}\"", esc(s))).collect::<Vec<_>>().join(",")
-    }
-    let tiles = info
-        .tiles
-        .iter()
-        .map(|t| {
-            format!(
-                "{{\"width\":{},\"height\":{},\"scaleFactors\":[{}]}}",
-                t.width,
-                t.height,
-                t.scale_factors.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let sizes = info
-        .sizes
-        .iter()
-        .map(|s| format!("{{\"width\":{},\"height\":{}}}", s.width, s.height))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{{\"@context\":\"{}\",\"id\":\"{}\",\"type\":\"{}\",\"protocol\":\"{}\",\"profile\":\"{}\",\"width\":{},\"height\":{},\"tiles\":[{}],\"sizes\":[{}],\"extraQualities\":[{}],\"extraFormats\":[{}],\"extraFeatures\":[{}]}}",
-        info.context,
-        esc(&info.id),
-        info.r#type,
-        info.protocol,
-        info.profile,
-        info.width,
-        info.height,
-        tiles,
-        sizes,
-        strs(&info.extra_qualities),
-        strs(&info.extra_formats),
-        strs(&info.extra_features)
-    )
 }
