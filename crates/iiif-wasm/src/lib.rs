@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use iiif_core::{IiifPath, ImageInfo, Limits, parse_path, plan};
+use iiif_core::{ImageInfo, Limits, parse_image_params, plan};
 use wasm_bindgen::prelude::*;
 
 use error::Error;
@@ -267,11 +267,8 @@ impl IiifSource {
 
 impl IiifSource {
     fn render_inner(&mut self, params: &str) -> Result<Outcome, Error> {
-        let req = match parse_path(&format!("_/{}", params.trim_start_matches('/'))) {
-            Ok(IiifPath::Image(r)) => r,
-            Ok(_) => return Err(Error::BadRequest("not an image request".into())),
-            Err(e) => return Err(Error::BadRequest(e.to_string())),
-        };
+        // The identifier is this source's; plan() doesn't look at it.
+        let req = parse_image_params(params).map_err(|e| Error::BadRequest(e.to_string()))?.request(String::new());
         if self.source.is_none() {
             let o = self.open();
             if o.status != "ok" {

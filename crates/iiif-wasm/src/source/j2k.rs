@@ -16,9 +16,24 @@ const HEADER_READ_AHEAD: u64 = 64 * 1024;
 /// A tile-part this short (SOT + SOD) carries no packet data.
 const EMPTY_PART: u64 = 14;
 
+// Markers.
+const SOC: u16 = 0xFF4F;
+const SIZ: u16 = 0xFF51;
+const COD: u16 = 0xFF52;
+const COC: u16 = 0xFF53;
+const TLM: u16 = 0xFF55;
+const PLM: u16 = 0xFF57;
+const POC: u16 = 0xFF5F;
+const PPM: u16 = 0xFF60;
 const SOT: u16 = 0xFF90;
 const SOD: u16 = 0xFF93;
 const EOC: u16 = 0xFFD9;
+/// The SOT segment's length field (Lsot) is always 10.
+const LSOT: u16 = 10;
+
+// Progression orders (COD SGcod) in which tile-part k can hold resolution k.
+const RLCP: u8 = 1;
+const RPCL: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Siz {
@@ -44,6 +59,13 @@ impl Siz {
     }
     pub fn height(&self) -> u32 {
         self.y - self.yo
+    }
+    /// The tiles that overlap `[x0, x1) x [y0, y1)` on the reference grid, row by row.
+    pub fn tiles_in(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<u32> {
+        let (tx0, tx1) = ((x0 - self.xto) / self.xt, (x1 - 1 - self.xto) / self.xt);
+        let (ty0, ty1) = ((y0 - self.yto) / self.yt, (y1 - 1 - self.yto) / self.yt);
+        let across = self.tiles_across();
+        (ty0..=ty1).flat_map(|ty| (tx0..=tx1).map(move |tx| ty * across + tx)).collect()
     }
     /// Tile `t`'s image area on the reference grid: `(x0, y0, x1, y1)`.
     pub fn tile_rect(&self, t: u32) -> (u32, u32, u32, u32) {
@@ -111,7 +133,7 @@ fn bad(m: &str) -> Error {
 fn locate(store: &mut Store) -> Result<(Vec<u8>, Option<usize>, u64, u64)> {
     let len = store.len();
     let head = get(store, 0, 12.min(len))?;
-    if head.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+    if head.len() >= 4 && be16(&head, 0) == SOC && be16(&head, 2) == SIZ {
         return Ok((Vec::new(), None, 0, len));
     }
     let mut prefix = Vec::new();
@@ -168,18 +190,63 @@ pub fn index(store: &mut Store, allow_walk: bool) -> Result<Index> {
 
 fn index_impl(store: &mut Store, allow_walk: bool, ignore_tlm: bool) -> Result<Index> {
     let (prefix, ihdr, cs, cs_end) = locate(store)?;
-    if get(store, cs, 2)? != [0xFF, 0x4F] {
+    let mut h = parse_main_header(store, cs)?;
+    if ignore_tlm {
+        h.tlm.clear();
+    }
+    let ntiles = h.siz.tiles_across() as usize * h.siz.tiles_down() as usize;
+    let (tiles, kind) = if !h.tlm.is_empty() {
+        (tiles_from_tlm(&mut h.tlm, ntiles, h.first_sot, cs_end)?, IndexKind::Tlm)
+    } else if allow_walk {
+        (tiles_from_sot_walk(store, ntiles, h.first_sot, cs_end)?, IndexKind::SotWalk)
+    } else {
+        return Err(Error::Whole("JPEG 2000 without a TLM index".into()));
+    };
+
+    let palette = prefix.windows(4).any(|w| w == b"pclr");
+    let by_resolution = !h.poc
+        && !palette
+        && matches!(h.progression, RLCP | RPCL)
+        && tiles.iter().all(|t| t.len() == h.levels as usize + 1);
+    Ok(Index {
+        prefix,
+        ihdr,
+        main: h.main,
+        siz_at: h.siz_at,
+        siz: h.siz,
+        levels: h.levels,
+        tiles,
+        by_resolution,
+        palette,
+        kind,
+    })
+}
+
+/// What the main header (SOC up to the first SOT) says.
+struct MainHeader {
+    /// The header bytes to reuse, without TLM/PLM.
+    main: Vec<u8>,
+    siz_at: usize,
+    siz: Siz,
+    /// Fewest decomposition levels over COD and every COC.
+    levels: u8,
+    progression: u8,
+    poc: bool,
+    /// TLM segments as (Ztlm, Ztlm Stlm entries...).
+    tlm: Vec<(u8, Vec<u8>)>,
+    first_sot: u64,
+}
+
+fn parse_main_header(store: &mut Store, cs: u64) -> Result<MainHeader> {
+    if get(store, cs, 2)? != SOC.to_be_bytes() {
         return Err(bad("no SOC"));
     }
-    let mut main = vec![0xFF, 0x4F];
-    let mut siz_at = None;
+    let mut main = SOC.to_be_bytes().to_vec();
     let mut siz = None;
-    let mut levels: Option<u8> = None;
     let mut cod_levels = None;
-    let mut progression = 0u8;
-    let mut poc = false;
-    let mut tlm: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut ncomp = 0usize;
+    let mut coc_levels: Option<u8> = None;
+    let (mut progression, mut poc) = (0, false);
+    let mut tlm = Vec::new();
     let mut p = cs + 2;
     loop {
         let m = get(store, p, 4)?;
@@ -190,27 +257,10 @@ fn index_impl(store: &mut Store, allow_walk: bool, ignore_tlm: bool) -> Result<I
         if marker >> 8 != 0xFF {
             return Err(bad("main header"));
         }
-        let l = be16(&m, 2) as u64;
-        let seg = get(store, p, 2 + l)?;
+        let seg = get(store, p, 2 + be16(&m, 2) as u64)?;
         match marker {
-            0xFF51 => {
-                if seg.len() < 40 {
-                    return Err(bad("SIZ"));
-                }
-                let v = |i: usize| be32(&seg, 6 + 4 * i);
-                let s = Siz { x: v(0), y: v(1), xo: v(2), yo: v(3), xt: v(4), yt: v(5), xto: v(6), yto: v(7) };
-                ncomp = be16(&seg, 38) as usize;
-                if seg.len() < 40 + 3 * ncomp || s.xt == 0 || s.yt == 0 || s.xo >= s.x || s.yo >= s.y {
-                    return Err(bad("SIZ"));
-                }
-                // Subsampled components would need per-component tile geometry.
-                if (0..ncomp).any(|c| seg[40 + 3 * c + 1] != 1 || seg[40 + 3 * c + 2] != 1) {
-                    return Err(Error::Fallback("JPEG2000: subsampled components".into()));
-                }
-                siz_at = Some(main.len());
-                siz = Some(s);
-            }
-            0xFF52 => {
+            SIZ => siz = Some((main.len(), parse_siz(&seg)?)),
+            COD => {
                 // Lcod Scod SGcod(progression, layers(2), mct) SPcod(levels, ...)
                 if seg.len() < 10 {
                     return Err(bad("COD"));
@@ -218,16 +268,16 @@ fn index_impl(store: &mut Store, allow_walk: bool, ignore_tlm: bool) -> Result<I
                 progression = seg[5];
                 cod_levels = Some(seg[9]);
             }
-            0xFF53 => {
-                // Lcoc Ccoc(1 or 2 bytes) Scoc SPcoc(levels, ...)
-                let at = if ncomp < 257 { 6 } else { 7 };
-                if let Some(&lv) = seg.get(at) {
-                    levels = Some(levels.map_or(lv, |l| l.min(lv)));
+            COC => {
+                // Lcoc Ccoc(1 byte, or 2 with 257+ components) Scoc SPcoc(levels, ...)
+                let ncomp = siz.map_or(0, |(_, (_, n))| n);
+                if let Some(&lv) = seg.get(if ncomp < 257 { 6 } else { 7 }) {
+                    coc_levels = Some(coc_levels.map_or(lv, |l| l.min(lv)));
                 }
             }
-            0xFF5F => poc = true,
-            0xFF60 => return Err(Error::Fallback("JPEG2000: PPM packed headers".into())),
-            0xFF55 => {
+            POC => poc = true,
+            PPM => return Err(Error::Fallback("JPEG2000: PPM packed headers".into())),
+            TLM => {
                 if seg.len() < 6 {
                     return Err(bad("TLM"));
                 }
@@ -235,93 +285,109 @@ fn index_impl(store: &mut Store, allow_walk: bool, ignore_tlm: bool) -> Result<I
             }
             _ => {}
         }
-        if !matches!(marker, 0xFF55 | 0xFF57) {
+        if !matches!(marker, TLM | PLM) {
             main.extend_from_slice(&seg);
         }
-        p += 2 + l;
+        p += seg.len() as u64;
     }
-    let siz = siz.ok_or_else(|| bad("no SIZ"))?;
+    let (siz_at, (siz, _)) = siz.ok_or_else(|| bad("no SIZ"))?;
     let cod_levels = cod_levels.ok_or_else(|| bad("no COD"))?;
-    let levels = levels.map_or(cod_levels, |l| l.min(cod_levels));
-    let first_sot = p;
-    let ntiles = siz.tiles_across() as usize * siz.tiles_down() as usize;
-    let mut tiles: Vec<Vec<(u64, u64)>> = vec![Vec::new(); ntiles];
-    let push = |tiles: &mut Vec<Vec<(u64, u64)>>, t: usize, off: u64, len: u64| -> Result<()> {
-        let slot = tiles.get_mut(t).ok_or_else(|| bad("tile index"))?;
-        if len > EMPTY_PART {
-            slot.push((off, len));
-        }
-        Ok(())
-    };
+    let levels = coc_levels.map_or(cod_levels, |l| l.min(cod_levels));
+    Ok(MainHeader { main, siz_at, siz, levels, progression, poc, tlm, first_sot: p })
+}
 
-    if ignore_tlm {
-        tlm.clear();
+/// The SIZ segment's image and tile geometry, and its component count.
+fn parse_siz(seg: &[u8]) -> Result<(Siz, usize)> {
+    if seg.len() < 40 {
+        return Err(bad("SIZ"));
     }
-    let kind = if !tlm.is_empty() {
-        tlm.sort_by_key(|(z, _)| *z);
-        let mut off = first_sot;
-        let mut seq = 0usize;
-        for (_, seg) in &tlm {
-            let stlm = seg[1];
-            let st = ((stlm >> 4) & 3) as usize;
-            let sp = if (stlm >> 6) & 1 == 1 { 4 } else { 2 };
-            if st == 3 {
-                return Err(bad("TLM ST"));
-            }
-            let mut i = 2;
-            while i + st + sp <= seg.len() {
-                let t = match st {
-                    0 => seq,
-                    1 => seg[i] as usize,
-                    _ => be16(seg, i) as usize,
-                };
-                let len = if sp == 4 { be32(seg, i + st) as u64 } else { be16(seg, i + st) as u64 };
-                push(&mut tiles, t, off, len)?;
-                off += len;
-                seq += 1;
-                i += st + sp;
-            }
-        }
-        if off > cs_end {
-            return Err(bad("TLM lengths overrun the codestream"));
-        }
-        IndexKind::Tlm
-    } else if allow_walk {
-        let mut p = first_sot;
-        while p + 12 <= cs_end {
-            let h = get(store, p, 12)?;
-            match be16(&h, 0) {
-                SOD => {
-                    // Kakadu: an empty tile-part's Psot (12) leaves out its SOD.
-                    p += 2;
-                    continue;
-                }
-                SOT => {}
-                EOC => break,
-                _ => return Err(bad("SOT chain")),
-            }
-            let t = be16(&h, 4) as usize;
-            let mut len = be32(&h, 6) as u64;
-            if len == 0 {
-                len = cs_end.saturating_sub(2) - p; // runs to EOC
-            }
-            if len < 12 || p + len > cs_end {
-                return Err(bad("Psot"));
-            }
-            push(&mut tiles, t, p, len)?;
-            p += len;
-        }
-        IndexKind::SotWalk
-    } else {
-        return Err(Error::Whole("JPEG 2000 without a TLM index".into()));
-    };
+    let v = |i: usize| be32(seg, 6 + 4 * i);
+    let s = Siz { x: v(0), y: v(1), xo: v(2), yo: v(3), xt: v(4), yt: v(5), xto: v(6), yto: v(7) };
+    let ncomp = be16(seg, 38) as usize;
+    if seg.len() < 40 + 3 * ncomp || s.xt == 0 || s.yt == 0 || s.xo >= s.x || s.yo >= s.y {
+        return Err(bad("SIZ"));
+    }
+    // Subsampled components would need per-component tile geometry.
+    if (0..ncomp).any(|c| seg[40 + 3 * c + 1] != 1 || seg[40 + 3 * c + 2] != 1) {
+        return Err(Error::Fallback("JPEG2000: subsampled components".into()));
+    }
+    Ok((s, ncomp))
+}
 
-    let palette = prefix.windows(4).any(|w| w == b"pclr");
-    let by_resolution = !poc
-        && !palette
-        && matches!(progression, 1 | 2) // RLCP, RPCL
-        && tiles.iter().all(|t| t.len() == levels as usize + 1);
-    Ok(Index { prefix, ihdr, main, siz_at: siz_at.unwrap(), siz, levels, tiles, by_resolution, palette, kind })
+/// Record a tile-part, skipping empty ones.
+fn add_part(tiles: &mut [Vec<(u64, u64)>], t: usize, off: u64, len: u64) -> Result<()> {
+    let slot = tiles.get_mut(t).ok_or_else(|| bad("tile index"))?;
+    if len > EMPTY_PART {
+        slot.push((off, len));
+    }
+    Ok(())
+}
+
+/// Tile-parts from the TLM lengths: they follow each other from the first SOT.
+fn tiles_from_tlm(
+    tlm: &mut [(u8, Vec<u8>)],
+    ntiles: usize,
+    first_sot: u64,
+    cs_end: u64,
+) -> Result<Vec<Vec<(u64, u64)>>> {
+    tlm.sort_by_key(|(z, _)| *z);
+    let mut tiles = vec![Vec::new(); ntiles];
+    let mut off = first_sot;
+    let mut seq = 0usize;
+    for (_, seg) in tlm.iter() {
+        // Stlm: ST = bytes per tile index (0: in order), SP = 2 or 4 bytes per length.
+        let stlm = seg[1];
+        let st = ((stlm >> 4) & 3) as usize;
+        let sp = if (stlm >> 6) & 1 == 1 { 4 } else { 2 };
+        if st == 3 {
+            return Err(bad("TLM ST"));
+        }
+        for entry in seg[2..].chunks_exact(st + sp) {
+            let t = match st {
+                0 => seq,
+                1 => entry[0] as usize,
+                _ => be16(entry, 0) as usize,
+            };
+            let len = if sp == 4 { be32(entry, st) as u64 } else { be16(entry, st) as u64 };
+            add_part(&mut tiles, t, off, len)?;
+            off += len;
+            seq += 1;
+        }
+    }
+    if off > cs_end {
+        return Err(bad("TLM lengths overrun the codestream"));
+    }
+    Ok(tiles)
+}
+
+/// Tile-parts found by reading every SOT header in turn.
+fn tiles_from_sot_walk(store: &mut Store, ntiles: usize, first_sot: u64, cs_end: u64) -> Result<Vec<Vec<(u64, u64)>>> {
+    let mut tiles = vec![Vec::new(); ntiles];
+    let mut p = first_sot;
+    while p + 12 <= cs_end {
+        let h = get(store, p, 12)?;
+        match be16(&h, 0) {
+            SOD => {
+                // Kakadu: an empty tile-part's Psot (12) leaves out its SOD.
+                p += 2;
+                continue;
+            }
+            SOT => {}
+            EOC => break,
+            _ => return Err(bad("SOT chain")),
+        }
+        let t = be16(&h, 4) as usize;
+        let mut len = be32(&h, 6) as u64;
+        if len == 0 {
+            len = cs_end.saturating_sub(2) - p; // runs to EOC
+        }
+        if len < 12 || p + len > cs_end {
+            return Err(bad("Psot"));
+        }
+        add_part(&mut tiles, t, p, len)?;
+        p += len;
+    }
+    Ok(tiles)
 }
 
 impl Index {
@@ -349,7 +415,7 @@ impl Index {
         }
         let n = parts.len();
         for (k, part) in parts.iter().enumerate() {
-            if part.len() < 14 || be16(part, 0) != SOT || be16(part, 2) != 10 {
+            if (part.len() as u64) < EMPTY_PART || be16(part, 0) != SOT || be16(part, 2) != LSOT {
                 return Err(bad("tile-part does not start with SOT"));
             }
             let at = cs.len();

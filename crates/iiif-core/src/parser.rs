@@ -24,11 +24,7 @@ pub fn parse_region(s: &str) -> Option<Region> {
         }
         v[i] = n;
     }
-    if pct {
-        Some(Region::Percentage(v[0], v[1], v[2], v[3]))
-    } else {
-        Some(Region::Absolute(v[0], v[1], v[2], v[3]))
-    }
+    if pct { Some(Region::Percentage(v[0], v[1], v[2], v[3])) } else { Some(Region::Absolute(v[0], v[1], v[2], v[3])) }
 }
 
 pub fn parse_size(s: &str) -> Option<Size> {
@@ -103,10 +99,14 @@ pub fn parse_format(s: &str) -> Option<Format> {
 /// A parsed IIIF Image API path (everything after `/iiif/3/`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum IiifPath {
-    Info { identifier: String },
+    Info {
+        identifier: String,
+    },
     Image(ImageRequest),
     /// `/iiif/3/{id}` with nothing after it: spec says redirect to info.json
-    Base { identifier: String },
+    Base {
+        identifier: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,31 +135,61 @@ pub fn parse_path(full_path: &str) -> Result<IiifPath, ParseError> {
         }
         return Ok(IiifPath::Info { identifier: segments[..len - 1].join("/") });
     }
-
+    // Only an image request if the tail looks like one; otherwise the whole path
+    // is a "base URI" for an identifier with many slashes.
     if len >= 5 {
-        // Only treat it as an image request if the tail actually looks like one,
-        // otherwise fall through to a "base URI" for identifiers with many slashes.
-        if let Some((quality_str, format_str)) = segments[len - 1].rsplit_once('.') {
-            if let (Some(quality), Some(format)) = (parse_quality(quality_str), parse_format(format_str)) {
-                let region = parse_region(segments[len - 4]).ok_or(ParseError::Invalid("Invalid region"))?;
-                let size = parse_size(segments[len - 3]).ok_or(ParseError::Invalid("Invalid size"))?;
-                let rotation = parse_rotation(segments[len - 2]).ok_or(ParseError::Invalid("Invalid rotation"))?;
-                return Ok(IiifPath::Image(ImageRequest {
-                    identifier: segments[..len - 4].join("/"),
-                    region,
-                    size,
-                    rotation,
-                    quality,
-                    format,
-                }));
-            }
+        if let Some(params) = ImageParams::from_segments(&segments[len - 4..]) {
+            return Ok(IiifPath::Image(params?.request(segments[..len - 4].join("/"))));
         }
     }
-
     if full_path.is_empty() {
         return Err(ParseError::Invalid("Missing identifier"));
     }
     Ok(IiifPath::Base { identifier: full_path.trim_end_matches('/').to_string() })
+}
+
+/// The parameters of an image request, without its identifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageParams {
+    pub region: Region,
+    pub size: Size,
+    pub rotation: Rotation,
+    pub quality: Quality,
+    pub format: Format,
+}
+
+impl ImageParams {
+    /// The full request for `identifier`.
+    pub fn request(self, identifier: String) -> ImageRequest {
+        let Self { region, size, rotation, quality, format } = self;
+        ImageRequest { identifier, region, size, rotation, quality, format }
+    }
+
+    /// `[region, size, rotation, quality.format]`. `None` when the last segment
+    /// isn't a known `{quality}.{format}` (so this isn't an image request at all).
+    fn from_segments(s: &[&str]) -> Option<Result<Self, ParseError>> {
+        let (quality, format) = s[3].rsplit_once('.')?;
+        let (quality, format) = (parse_quality(quality)?, parse_format(format)?);
+        let parsed = || {
+            Ok(Self {
+                region: parse_region(s[0]).ok_or(ParseError::Invalid("Invalid region"))?,
+                size: parse_size(s[1]).ok_or(ParseError::Invalid("Invalid size"))?,
+                rotation: parse_rotation(s[2]).ok_or(ParseError::Invalid("Invalid rotation"))?,
+                quality,
+                format,
+            })
+        };
+        Some(parsed())
+    }
+}
+
+/// Parse `{region}/{size}/{rotation}/{quality}.{format}` on its own.
+pub fn parse_image_params(params: &str) -> Result<ImageParams, ParseError> {
+    let segments: Vec<&str> = params.trim_matches('/').split('/').collect();
+    if segments.len() != 4 {
+        return Err(ParseError::Invalid("not an image request"));
+    }
+    ImageParams::from_segments(&segments).unwrap_or(Err(ParseError::Invalid("Invalid quality or format")))
 }
 
 #[cfg(test)]
@@ -199,10 +229,7 @@ mod tests {
 
     #[test]
     fn test_parse_path() {
-        assert_eq!(
-            parse_path("a/b/c.tif/info.json"),
-            Ok(IiifPath::Info { identifier: "a/b/c.tif".into() })
-        );
+        assert_eq!(parse_path("a/b/c.tif/info.json"), Ok(IiifPath::Info { identifier: "a/b/c.tif".into() }));
         match parse_path("item/sub/file.jp2/0,0,512,512/512,/0/default.jpg").unwrap() {
             IiifPath::Image(r) => {
                 assert_eq!(r.identifier, "item/sub/file.jp2");
@@ -213,5 +240,18 @@ mod tests {
         }
         assert_eq!(parse_path("x.tif"), Ok(IiifPath::Base { identifier: "x.tif".into() }));
         assert!(parse_path("x.tif/bad/max/0/default.jpg").is_err());
+    }
+
+    #[test]
+    fn test_parse_image_params() {
+        let p = parse_image_params("/0,0,512,512/512,/!90/gray.png").unwrap();
+        assert_eq!(p.size, Size::Width(512));
+        assert_eq!(p.rotation, Rotation { degrees: 90.0, mirror: true });
+        assert_eq!((p.quality, p.format), (Quality::Gray, Format::Png));
+        let msg = |s: &str| parse_image_params(s).unwrap_err().to_string();
+        assert_eq!(msg("full/max/0"), "not an image request");
+        assert_eq!(msg("a/full/max/0/default.jpg"), "not an image request");
+        assert_eq!(msg("full/max/0/default.xyz"), "Invalid quality or format");
+        assert_eq!(msg("full/nope/0/default.jpg"), "Invalid size");
     }
 }

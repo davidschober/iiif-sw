@@ -7,6 +7,6 @@ pub mod plan;
 pub mod types;
 
 pub use info::ImageInfo;
-pub use parser::{IiifPath, parse_path};
+pub use parser::{IiifPath, ImageParams, parse_image_params, parse_path};
 pub use plan::{Limits, Plan, PlanError, Rect, plan};
 pub use types::*;

@@ -122,6 +122,21 @@ impl Jp2Tiled {
         self.max_pixels = max;
     }
 
+    /// Each tile is decoded whole (palette images at full resolution), so each must fit the budget.
+    fn check_tile_budget(&self, tiles: &[u32], r: u32) -> Result<()> {
+        let r = if self.ix.palette { 0 } else { r };
+        for &t in tiles {
+            let (x0, y0, x1, y1) = self.ix.siz.tile_rect(t);
+            let px = (down(x1, r) - down(x0, r)) as u64 * (down(y1, r) - down(y0, r)) as u64;
+            if px > self.max_pixels {
+                return Err(Error::Fallback(format!(
+                    "JPEG2000 tile decode of {px} px exceeds the client pixel budget"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn tile(&mut self, t: u32, r: u32) -> Result<Rc<RgbaImage>> {
         if let Some(img) = self.cache.get(&(t, r)) {
             return Ok(img);
@@ -151,15 +166,12 @@ impl Jp2Tiled {
     pub fn render(&mut self, region: Rect, out_w: u32, out_h: u32) -> Result<RgbaImage> {
         let siz = self.ix.siz;
         let r = reduction(region, out_w, out_h, self.ix.levels as u32);
-        // Region on the reference grid.
+        // Region on the reference grid, and the tiles it touches.
         let gx0 = siz.xo + region.x;
         let gy0 = siz.yo + region.y;
         let gx1 = (gx0 + region.w).min(siz.x);
         let gy1 = (gy0 + region.h).min(siz.y);
-        let (tx0, tx1) = ((gx0 - siz.xto) / siz.xt, (gx1 - 1 - siz.xto) / siz.xt);
-        let (ty0, ty1) = ((gy0 - siz.yto) / siz.yt, (gy1 - 1 - siz.yto) / siz.yt);
-        let across = siz.tiles_across();
-        let tiles: Vec<u32> = (ty0..=ty1).flat_map(|ty| (tx0..=tx1).map(move |tx| ty * across + tx)).collect();
+        let tiles = siz.tiles_in(gx0, gy0, gx1, gy1);
 
         // Canvas: the region at reduction r.
         let cx0 = (gx0 >> r).max(down(siz.xo, r));
@@ -170,33 +182,14 @@ impl Jp2Tiled {
         if cw as u64 * ch as u64 > self.max_pixels {
             return Err(Error::Fallback(format!("JPEG2000 region at {cw}x{ch} exceeds the client pixel budget")));
         }
-        let decode_scale = if self.ix.palette { 0 } else { r };
-        for &t in &tiles {
-            let (x0, y0, x1, y1) = siz.tile_rect(t);
-            let px = (down(x1, decode_scale) - down(x0, decode_scale)) as u64
-                * (down(y1, decode_scale) - down(y0, decode_scale)) as u64;
-            if px > self.max_pixels {
-                return Err(Error::Fallback(format!(
-                    "JPEG2000 tile decode of {px} px exceeds the client pixel budget"
-                )));
-            }
-        }
+        self.check_tile_budget(&tiles, r)?;
 
-        // Pass 1: ask for every missing tile-part at once.
-        {
-            let mut st = self.store.borrow_mut();
-            for &t in &tiles {
-                if self.cache.contains(&(t, r)) {
-                    continue;
-                }
-                for &(o, l) in self.ix.parts_for(t, r) {
-                    st.need(o, l);
-                }
-            }
-            if st.has_missing() {
-                return Err(st.take_need());
-            }
-        }
+        // Pass 1: ask for every missing tile-part at once (one round trip).
+        let missing = tiles
+            .iter()
+            .filter(|&&t| !self.cache.contains(&(t, r)))
+            .flat_map(|&t| self.ix.parts_for(t, r).iter().copied());
+        self.store.borrow_mut().need_all(missing)?;
 
         // Pass 2: decode and composite.
         let mut canvas = RgbaImage::new(cw, ch);

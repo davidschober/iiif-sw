@@ -123,6 +123,15 @@ impl Store {
         }
     }
 
+    /// Record every `(start, len)` as needed. If any bytes are missing, returns
+    /// `NeedData` for all of them, so one round trip fetches everything.
+    pub fn need_all(&mut self, ranges: impl IntoIterator<Item = (u64, u64)>) -> Result<(), Error> {
+        for (start, len) in ranges {
+            self.need(start, len);
+        }
+        if self.has_missing() { Err(self.take_need()) } else { Ok(()) }
+    }
+
     /// Copy `[start, start+len)` out, or record it as needed and return `None`.
     pub fn read_bytes(&mut self, start: u64, len: u64) -> Option<Vec<u8>> {
         let end = (start + len).min(self.len());
@@ -337,6 +346,18 @@ mod tests {
         let mut full = Store::Full(vec![1, 2, 3]);
         assert_eq!(full.read_bytes(1, 10).unwrap(), vec![2, 3]);
         assert!(full.need(0, 1000) && !full.has_missing());
+    }
+
+    #[test]
+    fn need_all_asks_for_everything_missing_at_once() {
+        let mut s = Store::sparse(100);
+        s.insert(0, &[0; 10]);
+        assert!(s.need_all([(0, 10)]).is_ok());
+        match s.need_all([(0, 10), (20, 5), (50, 5)]) {
+            Err(Error::NeedData { ranges }) => assert_eq!(ranges, vec![(20, 55)]),
+            other => panic!("{other:?}"),
+        }
+        assert!(!s.has_missing());
     }
 
     #[test]
