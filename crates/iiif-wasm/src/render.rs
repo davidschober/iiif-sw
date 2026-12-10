@@ -3,13 +3,15 @@
 
 use std::io::Cursor;
 
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, GrayAlphaImage, GrayImage, ImageFormat, LumaA, RgbImage, RgbaImage, imageops};
 use iiif_core::{Format, Plan, Quality};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, GrayAlphaImage, GrayImage, ImageFormat, Luma, LumaA, RgbImage, RgbaImage, imageops};
 
 use crate::error::{Error, Result};
 
-pub const JPEG_QUALITY: u8 = 85;
+const JPEG_QUALITY: u8 = 85;
+/// Grey levels above this are white in `bitonal` output.
+const BITONAL_THRESHOLD: u8 = 128;
 
 /// An encoded image and its pixel size (after rotation).
 pub struct Encoded {
@@ -18,78 +20,76 @@ pub struct Encoded {
     pub height: u32,
 }
 
+/// Mirror, rotate, apply the quality and encode an already extracted and scaled region.
 pub fn finish(img: RgbaImage, plan: &Plan, has_alpha: bool) -> Result<Encoded> {
-    // 3a. Mirror (before rotation).
     let img = if plan.mirror { imageops::flip_horizontal(&img) } else { img };
-
-    // 3b. Rotate.
-    let (img, has_alpha) = if plan.rotation == 0.0 {
-        (img, has_alpha)
-    } else if plan.is_orthogonal_rotation() {
-        let img = match plan.rotation as u32 {
-            90 => imageops::rotate90(&img),
-            180 => imageops::rotate180(&img),
-            270 => imageops::rotate270(&img),
-            _ => img,
-        };
-        (img, has_alpha)
-    } else {
-        (rotate_arbitrary(&img, plan.rotation), true)
-    };
-
+    let (img, has_alpha) = rotate(img, plan, has_alpha);
     let (width, height) = img.dimensions();
+    let keep_alpha = has_alpha && matches!(plan.format, Format::Png | Format::Webp | Format::Gif | Format::Tif);
+    let bytes = encode(apply_quality(img, plan.quality, keep_alpha), plan.format)?;
+    Ok(Encoded { bytes, width, height })
+}
 
-    // 4. Quality + 5. Format.
-    let alpha_ok = matches!(plan.format, Format::Png | Format::Webp | Format::Gif | Format::Tif);
-    let keep_alpha = has_alpha && alpha_ok;
-    let dynimg = match plan.quality {
-        Quality::Default | Quality::Color => {
-            if keep_alpha {
-                DynamicImage::ImageRgba8(img)
-            } else {
-                DynamicImage::ImageRgb8(flatten_rgb(&img))
-            }
-        }
-        Quality::Gray | Quality::Bitonal => {
-            let bitonal = plan.quality == Quality::Bitonal;
-            let (w, h) = img.dimensions();
-            let flat = if keep_alpha { None } else { Some(flatten_rgb(&img)) };
-            let luma = |r: u8, g: u8, b: u8| -> u8 {
-                let l = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round() as u8;
-                if bitonal { if l > 128 { 255 } else { 0 } } else { l }
-            };
-            match flat {
-                Some(rgb) => {
-                    let mut g = GrayImage::new(w, h);
-                    for (d, s) in g.pixels_mut().zip(rgb.pixels()) {
-                        d.0[0] = luma(s.0[0], s.0[1], s.0[2]);
-                    }
-                    DynamicImage::ImageLuma8(g)
-                }
-                None => {
-                    let mut g = GrayAlphaImage::new(w, h);
-                    for (d, s) in g.pixels_mut().zip(img.pixels()) {
-                        *d = LumaA([luma(s.0[0], s.0[1], s.0[2]), s.0[3]]);
-                    }
-                    DynamicImage::ImageLumaA8(g)
-                }
-            }
+/// Clockwise rotation. An arbitrary angle leaves transparent corners, so the result has alpha.
+fn rotate(img: RgbaImage, plan: &Plan, has_alpha: bool) -> (RgbaImage, bool) {
+    if !plan.is_orthogonal_rotation() {
+        return (rotate_arbitrary(&img, plan.rotation), true);
+    }
+    let img = match plan.rotation as u32 {
+        90 => imageops::rotate90(&img),
+        180 => imageops::rotate180(&img),
+        270 => imageops::rotate270(&img),
+        _ => img, // 0
+    };
+    (img, has_alpha)
+}
+
+/// Colour, grey or bitonal pixels, with alpha only when the output keeps it
+/// (otherwise composited onto white).
+fn apply_quality(img: RgbaImage, quality: Quality, keep_alpha: bool) -> DynamicImage {
+    let bitonal = match quality {
+        Quality::Default | Quality::Color if keep_alpha => return DynamicImage::ImageRgba8(img),
+        Quality::Default | Quality::Color => return DynamicImage::ImageRgb8(flatten_rgb(&img)),
+        Quality::Gray => false,
+        Quality::Bitonal => true,
+    };
+    let grey = |r: u8, g: u8, b: u8| {
+        // Rec. 709 luma.
+        let l = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round() as u8;
+        if !bitonal {
+            l
+        } else if l > BITONAL_THRESHOLD {
+            255
+        } else {
+            0
         }
     };
+    let (w, h) = img.dimensions();
+    if keep_alpha {
+        DynamicImage::ImageLumaA8(GrayAlphaImage::from_fn(w, h, |x, y| {
+            let [r, g, b, a] = img.get_pixel(x, y).0;
+            LumaA([grey(r, g, b), a])
+        }))
+    } else {
+        let rgb = flatten_rgb(&img);
+        DynamicImage::ImageLuma8(GrayImage::from_fn(w, h, |x, y| {
+            let [r, g, b] = rgb.get_pixel(x, y).0;
+            Luma([grey(r, g, b)])
+        }))
+    }
+}
 
+fn encode(img: DynamicImage, format: Format) -> Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
-    match plan.format {
-        Format::Jpg => {
-            let mut enc = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
-            enc.encode_image(&dynimg)?;
-        }
-        Format::Png => dynimg.write_to(&mut out, ImageFormat::Png)?,
-        Format::Webp => dynimg.write_to(&mut out, ImageFormat::WebP)?,
-        Format::Gif => DynamicImage::ImageRgba8(dynimg.into_rgba8()).write_to(&mut out, ImageFormat::Gif)?,
-        Format::Tif => dynimg.write_to(&mut out, ImageFormat::Tiff)?,
+    match format {
+        Format::Jpg => JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY).encode_image(&img)?,
+        Format::Png => img.write_to(&mut out, ImageFormat::Png)?,
+        Format::Webp => img.write_to(&mut out, ImageFormat::WebP)?,
+        Format::Gif => DynamicImage::ImageRgba8(img.into_rgba8()).write_to(&mut out, ImageFormat::Gif)?,
+        Format::Tif => img.write_to(&mut out, ImageFormat::Tiff)?,
         Format::Pdf => return Err(Error::Fallback("PDF output is rendered by the server".into())),
     }
-    Ok(Encoded { bytes: out.into_inner(), width, height })
+    Ok(out.into_inner())
 }
 
 /// Composite onto white and drop alpha.
@@ -107,7 +107,7 @@ fn flatten_rgb(img: &RgbaImage) -> RgbImage {
 
 /// Clockwise rotation by an arbitrary angle onto an enlarged transparent canvas
 /// (bilinear sampling).
-pub fn rotate_arbitrary(src: &RgbaImage, degrees: f64) -> RgbaImage {
+fn rotate_arbitrary(src: &RgbaImage, degrees: f64) -> RgbaImage {
     let (w, h) = src.dimensions();
     let t = degrees.to_radians();
     let (sin, cos) = t.sin_cos();
@@ -138,12 +138,9 @@ pub fn rotate_arbitrary(src: &RgbaImage, degrees: f64) -> RgbaImage {
             let mut px = [0u8; 4];
             // Premultiplied bilinear so transparent edges don't bleed black.
             let mut acc = [0f64; 4];
-            for (dx, dy, wgt) in [
-                (0, 0, (1.0 - fx) * (1.0 - fy)),
-                (1, 0, fx * (1.0 - fy)),
-                (0, 1, (1.0 - fx) * fy),
-                (1, 1, fx * fy),
-            ] {
+            for (dx, dy, wgt) in
+                [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)]
+            {
                 let a = at(x0 + dx, y0 + dy, 3);
                 for c in 0..3 {
                     acc[c] += at(x0 + dx, y0 + dy, c) * a * wgt;
