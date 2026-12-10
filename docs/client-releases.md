@@ -1,6 +1,6 @@
 # Browser client: releases and the sites that use it
 
-The browser client (`web/sw.js`, `web/register.js`, and the WASM bundle built
+The browser client (`web/sw.js` with its helpers `web/sw-lib.js`, `web/register.js`, and the WASM bundle built
 from `crates/iiif-wasm`) is released from this repo,
 [davidschober/iiif-sw](https://github.com/davidschober/iiif-sw). Other sites pin a release
 and download it at build time, so they never need a Rust toolchain.

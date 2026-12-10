@@ -46,11 +46,13 @@
  * directory containing this file so the WASM bundle can be found.
  */
 
-/* global wasm_bindgen */
+/* global wasm_bindgen, IIIFWasmLib */
 'use strict';
 
 const BASE = self.IIIF_WASM_BASE || new URL('.', self.location.href).href;
-importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
+importScripts(new URL('sw-lib.js', BASE).href, new URL('pkg/iiif_wasm.js', BASE).href);
+const { STATUS, parseIiifUrl, withTemplate, templateFor, sourceFromTemplate, discoverSource, sizeMismatch, upgradedInfo, readOutcome, flag, number } =
+  IIIFWasmLib;
 
 // Release version, stamped by scripts/package-client.sh (reported by IIIFWasm.stats()).
 const CLIENT_VERSION = 'dev';
@@ -67,34 +69,33 @@ const SOURCE_CACHE = `iiif-wasm-sources-${VERSION}`;
 const META_CACHE = `iiif-wasm-meta-${VERSION}`;
 const SETTINGS_KEY = new URL('__iiif-wasm/settings', self.registration.scope).href;
 
+// Bytes read first from every source: enough to identify it and, usually, to
+// parse a JPEG 2000 main header. Kept small: the JP2 tile-parts of a thumbnail
+// are often only a few KB.
+const FIRST_READ = 32 * 1024;
+const MAX_ROUND_TRIPS = 64; // per render, before giving up
+const MAX_OPEN_SOURCES = 6; // decoded sources kept open (LRU)
+const MAX_RESOLVED_SERVICES = 500; // image service -> source verdicts kept
+const MAX_RECENT_FALLBACKS = 20; // kept for IIIFWasm.stats()
+const TRIM_EVERY = 100; // tile cache puts between size checks
+const UPGRADED_TILE_SIZE = 512; // tile grid declared in an upgraded info.json
+const TILE_MAX_AGE = 86400; // seconds, for rendered tiles
+
 const params = new URL(self.location.href).searchParams;
 const OPTS = self.IIIF_WASM_CONFIG || {};
-const num = (v) => (v == null || v === '' ? undefined : Number(v));
 const CONFIG = {
   templates: [],
-  discover: params.get('discover') ? params.get('discover') !== '0' : OPTS.discover !== false,
-  maxPixels: num(params.get('maxPixels')) || OPTS.maxPixels || 40_000_000,
-  maxSourceBytes: (num(params.get('maxSourceMB')) || OPTS.maxSourceMB || 200) * 1024 * 1024,
-  tileCacheEntries: num(params.get('tileCache')) || OPTS.tileCache || 3000,
-  maxOpenSources: 6,
+  discover: flag(params, OPTS, 'discover'),
+  maxPixels: number(params, OPTS, 'maxPixels', 40_000_000),
+  maxSourceBytes: number(params, OPTS, 'maxSourceMB', 200) * 1024 * 1024,
+  tileCacheEntries: number(params, OPTS, 'tileCache', 3000),
   // Rewrite a level 0 / untiled info.json that advertises a source so viewers
   // deep-zoom through this worker (the published file stays as it is).
-  upgradeInfo: params.get('upgradeInfo') ? params.get('upgradeInfo') !== '0' : OPTS.upgradeInfo !== false,
+  upgradeInfo: flag(params, OPTS, 'upgradeInfo'),
   debug: params.get('debug') === '1' || !!OPTS.debug,
 };
 
-function addTemplate(t) {
-  if (!t || !t.prefix || !t.source) return;
-  const tpl = {
-    prefix: new URL(t.prefix, self.location.origin).href,
-    source: t.source.includes('{id}') ? t.source : `${t.source}{id}`,
-    static: !!t.static,
-  };
-  tpl.source = tpl.source.startsWith('http') ? tpl.source : new URL(tpl.source, self.location.origin).href.replace('%7Bid%7D', '{id}');
-  CONFIG.templates = CONFIG.templates.filter((x) => x.prefix !== tpl.prefix);
-  CONFIG.templates.push(tpl);
-  CONFIG.templates.sort((a, b) => b.prefix.length - a.prefix.length); // most specific first
-}
+const addTemplate = (t) => (CONFIG.templates = withTemplate(CONFIG.templates, t, self.location.origin));
 const pair = (s) => s.split('|');
 (OPTS.templates || []).forEach(addTemplate);
 params.getAll('template').map(pair).forEach(([prefix, source]) => addTemplate({ prefix, source }));
@@ -118,9 +119,10 @@ const wasmReady = wasm_bindgen({ module_or_path: new URL('pkg/iiif_wasm_bg.wasm'
     wasmBroken = true;
     console.warn('[iiif-wasm] failed to initialise WebAssembly; passing requests through', e);
   });
+const wasmUsable = () => !!wasm && !wasmBroken;
 
 // ---------------------------------------------------------------------------
-// Settings + stats
+// State: settings, stats, and what is known about services and sources
 // ---------------------------------------------------------------------------
 
 let enabled = true;
@@ -140,21 +142,39 @@ const settingsReady = caches
   })
   .catch(() => {});
 
-// Bytes read first from every source: enough to identify it and, usually, to
-// parse a JPEG 2000 main header. Kept small: the JP2 tile-parts of a thumbnail
-// are often only a few KB.
-const FIRST_READ = 32 * 1024;
-
 const stats = { wasm: 0, cache: 0, server: 0, badRequest: 0, errors: 0, upgradedInfo: 0, sourceBytes: 0, rangeRequests: 0, renderMs: 0 };
 const channel = 'BroadcastChannel' in self ? new BroadcastChannel('iiif-wasm') : null;
 
+/** Count one request of `kind` and tell listening pages (IIIFWasm.onTile). */
 function report(kind, url, extra = {}) {
   stats[kind] = (stats[kind] || 0) + 1;
   if (channel) channel.postMessage({ type: 'tile', kind, url, stats: { ...stats }, ...extra });
 }
 
+const serviceCache = new Map(); // image service base -> Promise<{ source, via, static, expect, reason }>
+const noSource = new Set(); // image services known to have no usable source: skipped synchronously
+const sources = new Map(); // source URL -> Promise<entry>, in LRU order
+const sourceModes = new Map(); // source URL -> how it is read, e.g. "jp2: ranged, tiled"
+const recentFallbacks = []; // last few { url, reason }
+
+/** Record what an image service resolves to. */
+function setResolution(base, resolution) {
+  serviceCache.set(base, Promise.resolve(resolution));
+  if (resolution.source) noSource.delete(base);
+  else noSource.add(base);
+}
+
+/** Forget every service verdict and open source (cached bytes and tiles stay). */
+function resetState() {
+  for (const entry of sources.values()) entry.then((e) => e.src && e.src.free()).catch(() => {});
+  sources.clear();
+  sourceModes.clear();
+  serviceCache.clear();
+  noSource.clear();
+}
+
 // ---------------------------------------------------------------------------
-// Lifecycle
+// Lifecycle and messages from register.js
 // ---------------------------------------------------------------------------
 
 self.addEventListener('install', (event) => {
@@ -176,100 +196,65 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   const msg = event.data || {};
   const reply = (data) => (event.ports && event.ports[0] ? event.ports[0].postMessage(data) : null);
-  (async () => {
-    switch (msg.type) {
-      case 'stats': {
-        const services = {};
-        for (const [base, p] of serviceCache) {
-          const r = await p.catch((e) => ({ source: null, reason: String(e) }));
-          services[base] = r.source ? `${r.via}: ${r.source}` : `server (${r.reason})`;
-        }
-        reply({ version: CLIENT_VERSION, enabled, stats: { ...stats }, config: CONFIG, wasm: !!wasm && !wasmBroken, sources: [...sources.keys()], sourceModes: Object.fromEntries(sourceModes), services, recentFallbacks });
-        break;
-      }
-      case 'set-enabled':
-        await settingsReady;
-        enabled = !!msg.value;
-        await saveSettings();
-        reply({ enabled });
-        break;
-      case 'configure': {
-        await settingsReady;
-        const incoming = (msg.templates || []).filter((t) => t && t.prefix && t.source);
-        for (const t of incoming) {
-          runtimeTemplates = runtimeTemplates.filter((x) => x.prefix !== t.prefix).concat([t]);
-          addTemplate(t);
-        }
-        if (incoming.length) {
-          serviceCache.clear();
-          noSource.clear();
-          await saveSettings();
-        }
-        reply({ templates: CONFIG.templates });
-        break;
-      }
-      case 'clear':
-        for (const entry of sources.values()) entry.then((e) => e.src && e.src.free()).catch(() => {});
-        sources.clear();
-        sourceModes.clear();
-        serviceCache.clear();
-        noSource.clear();
-        await Promise.all([caches.delete(TILE_CACHE), caches.delete(SOURCE_CACHE), caches.delete(META_CACHE)]);
-        await saveSettings(); // META_CACHE also held settings
-        for (const k of Object.keys(stats)) stats[k] = 0;
-        reply({ cleared: true });
-        break;
-      default:
-        reply({ error: 'unknown message' });
-    }
-  })().catch((e) => reply({ error: String(e) }));
+  const handlers = { stats: statsMessage, 'set-enabled': setEnabled, configure, clear };
+  const handler = Object.hasOwn(handlers, msg.type) ? handlers[msg.type] : async () => ({ error: 'unknown message' });
+  handler(msg)
+    .then(reply)
+    .catch((e) => reply({ error: String(e) }));
 });
+
+async function statsMessage() {
+  const services = {};
+  for (const [base, p] of serviceCache) {
+    const r = await p.catch((e) => ({ source: null, reason: String(e) }));
+    services[base] = r.source ? `${r.via}: ${r.source}` : `server (${r.reason})`;
+  }
+  return {
+    version: CLIENT_VERSION,
+    enabled,
+    stats: { ...stats },
+    config: CONFIG,
+    wasm: wasmUsable(),
+    sources: [...sources.keys()],
+    sourceModes: Object.fromEntries(sourceModes),
+    services,
+    recentFallbacks,
+  };
+}
+
+async function setEnabled(msg) {
+  await settingsReady;
+  enabled = !!msg.value;
+  await saveSettings();
+  return { enabled };
+}
+
+async function configure(msg) {
+  await settingsReady;
+  const incoming = (msg.templates || []).filter((t) => t && t.prefix && t.source);
+  for (const t of incoming) {
+    runtimeTemplates = runtimeTemplates.filter((x) => x.prefix !== t.prefix).concat([t]);
+    addTemplate(t);
+  }
+  if (incoming.length) {
+    serviceCache.clear();
+    noSource.clear();
+    await saveSettings();
+  }
+  return { templates: CONFIG.templates };
+}
+
+async function clear() {
+  resetState();
+  await Promise.all([caches.delete(TILE_CACHE), caches.delete(SOURCE_CACHE), caches.delete(META_CACHE)]);
+  await saveSettings(); // META_CACHE also held settings
+  for (const k of Object.keys(stats)) stats[k] = 0;
+  return { cleared: true };
+}
 
 // ---------------------------------------------------------------------------
 // Request routing
 // ---------------------------------------------------------------------------
-
-const QUALITY_FORMAT = /^(default|color|gray|bitonal)\.(jpg|jpeg|png|webp|gif|tif|tiff|jp2|pdf)$/;
-const ROTATION = /^!?\d+(\.\d+)?$/;
-
-/**
- * Recognise IIIF Image API URLs on any host:
- *   {base}/info.json                                   -> { base, info: true }
- *   {base}/{region}/{size}/{rotation}/{quality}.{fmt}  -> { base, params }
- */
-function parseIiifUrl(url) {
-  const path = url.origin + url.pathname;
-  if (path.endsWith('/info.json')) {
-    const base = path.slice(0, -'/info.json'.length);
-    return base.length > url.origin.length + 1 ? { base, info: true } : null;
-  }
-  const segs = path.split('/');
-  if (segs.length < 8) return null; // "https:", "", host, id, + 4 params
-  const tail = segs.slice(-4);
-  if (!QUALITY_FORMAT.test(tail[3]) || !ROTATION.test(decodeURIComponentSafe(tail[2]))) return null;
-  let decoded;
-  try {
-    decoded = tail.map(decodeURIComponent).join('/');
-  } catch {
-    return null;
-  }
-  return { base: segs.slice(0, -4).join('/'), params: decoded };
-}
-
-function decodeURIComponentSafe(s) {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
-}
-
-function templateFor(base) {
-  return CONFIG.templates.find((t) => (base + '/').startsWith(t.prefix));
-}
-
-// Image services already known to have no usable source: skip them synchronously.
-const noSource = new Set();
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -278,21 +263,18 @@ self.addEventListener('fetch', (event) => {
   if (url.searchParams.get('iiif-wasm') === 'off') return; // explicit bypass
   const m = parseIiifUrl(url);
   if (!m || noSource.has(m.base)) return;
-  if (!templateFor(m.base) && !CONFIG.discover) return;
-  if (m.info) {
-    event.respondWith(handleInfo(req, m));
-  } else {
-    event.respondWith(handleImage(req, url, m));
-  }
+  if (!templateFor(CONFIG.templates, m.base) && !CONFIG.discover) return;
+  event.respondWith(m.info ? handleInfo(req, m) : handleImage(req, url, m));
 });
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-IIIF-Renderer' };
+const text = (status, body) => new Response(body, { status, headers: { 'Content-Type': 'text/plain', ...CORS } });
+const json = (body, renderer) =>
+  new Response(body, { headers: { 'Content-Type': 'application/json', ...(renderer ? { 'X-IIIF-Renderer': renderer } : {}), ...CORS } });
 
 // ---------------------------------------------------------------------------
 // Source resolution: template -> source image service in info.json -> none
 // ---------------------------------------------------------------------------
-
-const serviceCache = new Map(); // image service base -> Promise<{ source, via, static, reason }>
 
 function resolveService(base) {
   let p = serviceCache.get(base);
@@ -302,53 +284,18 @@ function resolveService(base) {
     p.then((r) => {
       if (!r.source) noSource.add(base);
     });
-    if (serviceCache.size > 500) serviceCache.delete(serviceCache.keys().next().value);
+    if (serviceCache.size > MAX_RESOLVED_SERVICES) serviceCache.delete(serviceCache.keys().next().value);
   }
   return p;
 }
 
 async function resolveServiceUncached(base) {
   await settingsReady;
-  const t = templateFor(base);
-  if (t) {
-    const id = (base + '/').slice(t.prefix.length).replace(/\/$/, '');
-    return { source: t.source.replace('{id}', id), via: 'template', static: t.static };
-  }
+  const t = templateFor(CONFIG.templates, base);
+  if (t) return { source: sourceFromTemplate(t, base), via: 'template', static: t.static };
   if (!CONFIG.discover) return { source: null, reason: 'no template' };
   const info = await fetchInfoJson(`${base}/info.json`);
-  return discoverSource(info, `${base}/info.json`);
-}
-
-/**
- * The source image service advertised in info.json (`profile` in
- * SOURCE_PROFILES, docs/source-service.md), as a resolution:
- *   { source, via: 'service', expect: { width, height } }  or  { source: null, reason }.
- * `expect` is the full-resolution size the file must have to be used.
- */
-function discoverSource(info, infoUrl) {
-  if (!info || typeof info !== 'object') return { source: null, reason: 'unreadable info.json' };
-  const id = (o) => o.id || o['@id'];
-  const size = (o) => (Number.isInteger(o.width) && Number.isInteger(o.height) ? { width: o.width, height: o.height } : null);
-  const infoSize = size(info);
-
-  const profiles = (s) => [].concat(s.profile || []);
-  const svc = [].concat(info.service || []).find((s) => s && id(s) && profiles(s).some((p) => SOURCE_PROFILES.includes(p)));
-  if (!svc) return { source: null, reason: 'no source image service in info.json' };
-  const declared = size(svc);
-  if (declared && infoSize && (declared.width !== infoSize.width || declared.height !== infoSize.height)) {
-    return { source: null, reason: `source service is ${declared.width}x${declared.height}, info.json ${infoSize.width}x${infoSize.height}` };
-  }
-  return { source: new URL(id(svc), infoUrl).href, via: 'service', expect: declared || infoSize };
-}
-
-/** Why an opened source can't stand in for its image service, or null if it can. */
-function sizeMismatch(entry, expect) {
-  if (!expect || !entry.src) return null;
-  const { width, height } = entry.src;
-  if (!width || !height) return null; // not known until opened; open() ran in openSource
-  return width === expect.width && height === expect.height
-    ? null
-    : `source is ${width}x${height}, info.json ${expect.width}x${expect.height}`;
+  return discoverSource(info, `${base}/info.json`, SOURCE_PROFILES);
 }
 
 /** info.json for discovery: network first (it may have gained a source), cache when offline. */
@@ -366,119 +313,93 @@ async function fetchInfoJson(url) {
   return res.json();
 }
 
+/** Why an opened source can't stand in for its image service, or null if it can. */
+const entryMismatch = (entry, expect) => (entry.src ? sizeMismatch(entry.src, expect) : null);
+
+// ---------------------------------------------------------------------------
+// info.json
+// ---------------------------------------------------------------------------
+
 async function handleInfo(req, m) {
-  // Only templates matter here; discovery happens from the response below.
-  const svc = templateFor(m.base)
-    ? await resolveService(m.base)
-    : (await (serviceCache.get(m.base) || Promise.resolve(null))) || { source: null, static: false };
-  const cache = await caches.open(META_CACHE);
-
-  if (svc.static) {
-    // No IIIF server behind this prefix: describe the source ourselves.
-    try {
-      await wasmReady;
-      const entry = await getSource(svc.source);
-      if (entry.passthrough) throw new Error(entry.reason);
-      return new Response(entry.src.infoJson(m.base), {
-        headers: { 'Content-Type': 'application/json', 'X-IIIF-Renderer': 'wasm', ...CORS },
-      });
-    } catch (e) {
-      return new Response(`Cannot open source for ${m.base}: ${e.message || e}`, { status: 502, headers: CORS });
-    }
-  }
-
-  // Network first: the server's info.json is authoritative (ids, tiles...).
+  // Only templates resolve before the response; discovery happens from it.
+  const known = templateFor(CONFIG.templates, m.base) ? resolveService(m.base) : serviceCache.get(m.base);
+  const svc = (await known) || { source: null, static: false };
+  if (svc.static) return staticInfo(m, svc);
   try {
-    const res = await fetch(req);
-    if (res.ok && res.type !== 'opaque') {
-      cache.put(req.url, res.clone()).catch(() => {});
-      const info = await res.clone().json().catch(() => null);
-      let resolved = svc;
-      // A fresh info.json is authoritative for discovery: (re)prime the
-      // resolution so tiles don't refetch it and stale verdicts are replaced.
-      if (CONFIG.discover && !templateFor(m.base)) {
-        resolved = discoverSource(info, req.url);
-        serviceCache.set(m.base, Promise.resolve(resolved));
-        if (resolved.source) noSource.delete(m.base);
-        else noSource.add(m.base);
-      }
-      const upgraded = info && resolved.source ? await upgradeInfo(info, resolved) : null;
-      if (upgraded) return upgraded;
-    }
-    return res;
+    return await serverInfo(req, m, svc);
   } catch (err) {
-    const cached = await cache.match(req.url);
-    if (cached) {
-      const info = await cached.clone().json().catch(() => null);
-      const resolved = svc.source ? svc : discoverSource(info, req.url);
-      return (info && resolved.source && (await upgradeInfo(info, resolved))) || cached;
-    }
-    // Offline and never seen: synthesise from an already-open source.
-    const entry = svc.source && sources.get(svc.source);
-    const e = entry && (await entry.catch(() => null));
-    if (e && e.src && e.src.isOpen) {
-      return new Response(e.src.infoJson(m.base), { headers: { 'Content-Type': 'application/json', ...CORS } });
-    }
+    const offline = await offlineInfo(req, m, svc);
+    if (offline) return offline;
     throw err;
   }
 }
 
-const LEVEL2_FEATURES = [
-  'regionByPct', 'regionByPx', 'regionSquare', 'sizeByW', 'sizeByH', 'sizeByPct', 'sizeByWh',
-  'sizeByConfinedWh', 'sizeUpscaling', 'rotationBy90s', 'rotationArbitrary', 'mirroring',
-];
+/** No IIIF server behind this prefix: describe the source ourselves. */
+async function staticInfo(m, svc) {
+  try {
+    await wasmReady;
+    const entry = await getSource(svc.source);
+    if (entry.passthrough) throw new Error(entry.reason);
+    return json(entry.src.infoJson(m.base), 'wasm');
+  } catch (e) {
+    return text(502, `Cannot open source for ${m.base}: ${e.message || e}`);
+  }
+}
+
+/** The server's info.json (authoritative: ids, tiles...), upgraded when we can render it. */
+async function serverInfo(req, m, svc) {
+  const res = await fetch(req);
+  if (!res.ok || res.type === 'opaque') return res;
+  (await caches.open(META_CACHE)).put(req.url, res.clone()).catch(() => {});
+  const info = await res.clone().json().catch(() => null);
+  let resolved = svc;
+  // A fresh info.json is authoritative for discovery: (re)prime the resolution
+  // so tiles don't refetch it and stale verdicts are replaced.
+  if (CONFIG.discover && !templateFor(CONFIG.templates, m.base)) {
+    resolved = discoverSource(info, req.url, SOURCE_PROFILES);
+    setResolution(m.base, resolved);
+  }
+  return (info && resolved.source && (await upgradeInfo(info, resolved))) || res;
+}
+
+/** Offline: the cached info.json, or one synthesised from an already open source. Null if neither. */
+async function offlineInfo(req, m, svc) {
+  const cached = await (await caches.open(META_CACHE)).match(req.url);
+  if (cached) {
+    const info = await cached.clone().json().catch(() => null);
+    const resolved = svc.source ? svc : discoverSource(info, req.url, SOURCE_PROFILES);
+    return (info && resolved.source && (await upgradeInfo(info, resolved))) || cached;
+  }
+  const entry = svc.source && (await (sources.get(svc.source) || Promise.resolve(null)).catch(() => null));
+  return entry && entry.src && entry.src.isOpen ? json(entry.src.infoJson(m.base)) : null;
+}
 
 /**
  * A static level 0 service (e.g. GitHub Pages) can publish just preview sizes
- * plus a source image service. For pages controlled by this worker we
- * can do better: declare a tile grid and level 2 features, which the worker
- * renders. Only done when the source actually opens and has the right size,
- * so a viewer is never promised tiles that would 404.
- * `resolved` is a resolution ({ source, expect }). Returns null to leave the
- * response untouched.
+ * plus a source image service. For pages controlled by this worker we can do
+ * better: declare a tile grid and level 2 features, which the worker renders.
+ * Only done when the source actually opens and has the right size, so a viewer
+ * is never promised tiles that would 404. Null leaves the response untouched.
  */
 async function upgradeInfo(info, resolved) {
   if (!CONFIG.upgradeInfo || !enabled) return null;
-  const tiled = Array.isArray(info.tiles) && info.tiles.length > 0;
-  const level0 = /level0/.test(String(info.profile || ''));
-  if (tiled && !level0) return null; // already a capable server
-  if (!info.width || !info.height) return null;
+  const out = upgradedInfo(info, UPGRADED_TILE_SIZE);
+  if (!out) return null;
   try {
     await wasmReady;
-    if (wasmBroken || !wasm) return null;
+    if (!wasmUsable()) return null;
     const entry = await getSource(resolved.source);
-    if (entry.passthrough || sizeMismatch(entry, resolved.expect)) return null;
+    if (entry.passthrough || entryMismatch(entry, resolved.expect)) return null;
   } catch {
     return null;
   }
-  const tile = 512;
-  const scaleFactors = [1];
-  while (Math.ceil(info.width / scaleFactors.at(-1)) > tile || Math.ceil(info.height / scaleFactors.at(-1)) > tile) {
-    scaleFactors.push(scaleFactors.at(-1) * 2);
-  }
-  const v3 = !info['@id'];
-  // Replace the published preview sizes with one size per scale factor. Viewers
-  // (OpenSeadragon) read `sizes` as the exact level sizes when the counts line up,
-  // so previews that don't match the scale factors would distort every tile.
-  const sizes = scaleFactors
-    .slice(1)
-    .reverse()
-    .map((sf) => ({ ...(v3 ? { type: 'Size' } : {}), width: Math.ceil(info.width / sf), height: Math.ceil(info.height / sf) }));
-  const out = { ...info, tiles: [{ width: tile, height: tile, scaleFactors }], sizes };
-  if (!sizes.length) delete out.sizes;
-  if (v3) {
-    out.profile = 'level2';
-    out.extraFeatures = [...new Set([...(info.extraFeatures || []), ...LEVEL2_FEATURES])];
-    out.extraQualities = [...new Set([...(info.extraQualities || []), 'color', 'gray', 'bitonal'])];
-    out.extraFormats = [...new Set([...(info.extraFormats || []), 'png', 'webp'])];
-  } else {
-    out.profile = ['http://iiif.io/api/image/2/level2.json'];
-  }
-  stats.upgradedInfo = (stats.upgradedInfo || 0) + 1;
-  return new Response(JSON.stringify(out), {
-    headers: { 'Content-Type': 'application/json', 'X-IIIF-Renderer': 'wasm-upgraded', ...CORS },
-  });
+  stats.upgradedInfo++;
+  return json(JSON.stringify(out), 'wasm-upgraded');
 }
+
+// ---------------------------------------------------------------------------
+// Image requests
+// ---------------------------------------------------------------------------
 
 async function handleImage(req, url, m) {
   await settingsReady;
@@ -486,28 +407,20 @@ async function handleImage(req, url, m) {
   const cacheKey = url.origin + url.pathname;
   const t0 = performance.now();
   let svc = { static: false };
-  // With no IIIF server behind a static prefix there is nothing to fall back to.
-  const fallback = (reason) =>
-    svc.static
-      ? (report('errors', cacheKey, { reason }),
-        new Response(`Client-side rendering failed: ${reason}`, { status: 502, headers: { 'Content-Type': 'text/plain', ...CORS } }))
-      : passthrough(req, cacheKey, reason);
-
   try {
     svc = await resolveService(m.base);
     if (!svc.source) return passthrough(req, cacheKey, svc.reason);
 
     await wasmReady;
-    if (wasmBroken || !wasm) return fallback('wasm unavailable');
+    if (!wasmUsable()) return cannotRender(req, cacheKey, svc, 'wasm unavailable');
 
     const entry = await getSource(svc.source);
-    if (entry.passthrough) return fallback(entry.reason);
-    const mismatch = sizeMismatch(entry, svc.expect);
+    if (entry.passthrough) return cannotRender(req, cacheKey, svc, entry.reason);
+    const mismatch = entryMismatch(entry, svc.expect);
     if (mismatch) {
       // Never render this service from that file (also shown by IIIFWasm.stats()).
-      serviceCache.set(m.base, Promise.resolve({ source: null, reason: mismatch }));
-      noSource.add(m.base);
-      return fallback(mismatch);
+      setResolution(m.base, { source: null, reason: mismatch });
+      return cannotRender(req, cacheKey, svc, mismatch);
     }
 
     // Rendered tiles are keyed by the source's validator, so republishing a
@@ -521,50 +434,50 @@ async function handleImage(req, url, m) {
     }
 
     const out = await renderWithData(entry, m.params);
-    if (out.status === 'ok') {
-      const body = out.takeBytes();
-      const headers = {
+    if (out.status === STATUS.BAD_REQUEST) {
+      report('badRequest', cacheKey);
+      return text(400, out.message);
+    }
+    if (out.status !== STATUS.OK) return cannotRender(req, cacheKey, svc, `${out.status}: ${out.message}`);
+
+    const res = new Response(out.bytes, {
+      status: 200,
+      headers: {
         'Content-Type': out.contentType,
-        'Content-Length': String(body.byteLength),
-        'Cache-Control': 'public, max-age=86400',
+        'Content-Length': String(out.bytes.byteLength),
+        'Cache-Control': `public, max-age=${TILE_MAX_AGE}`,
         'X-IIIF-Renderer': 'wasm',
         ...CORS,
-      };
-      out.free();
-      const res = new Response(body, { status: 200, headers });
-      tiles.put(tileKey, res.clone()).then(trimTileCache).catch(() => {});
-      const ms = performance.now() - t0;
-      stats.renderMs += ms;
-      report('wasm', cacheKey, { ms: Math.round(ms), source: entry.src.kind });
-      return res;
-    }
-    if (out.status === 'bad_request') {
-      const msg = out.message;
-      out.free();
-      report('badRequest', cacheKey);
-      return new Response(msg, { status: 400, headers: { 'Content-Type': 'text/plain', ...CORS } });
-    }
-    const reason = `${out.status}: ${out.message}`;
-    out.free();
-    return fallback(reason);
+      },
+    });
+    tiles.put(tileKey, res.clone()).then(trimTileCache).catch(() => {});
+    const ms = performance.now() - t0;
+    stats.renderMs += ms;
+    report('wasm', cacheKey, { ms: Math.round(ms), source: entry.src.kind });
+    return res;
   } catch (err) {
     if (err instanceof WebAssembly.RuntimeError) {
       // A trap leaves the instance in an undefined state; stop using it.
       wasmBroken = true;
-      sources.clear();
+      resetState();
     }
-    stats.errors++;
     console.warn('[iiif-wasm] render failed', cacheKey, err);
-    return fallback(String(err));
+    if (!svc.static) stats.errors++; // cannotRender counts static failures
+    return cannotRender(req, cacheKey, svc, String(err));
   }
 }
 
-const recentFallbacks = []; // last few { url, reason } for debugging via IIIFWasm.stats()
+/** A request this worker won't render: the IIIF server's job, or a 502 when there is none (static). */
+function cannotRender(req, cacheKey, svc, reason) {
+  if (!svc.static) return passthrough(req, cacheKey, reason);
+  report('errors', cacheKey, { reason });
+  return text(502, `Client-side rendering failed: ${reason}`);
+}
 
 async function passthrough(req, url, reason) {
   log('server:', url, reason);
   recentFallbacks.push({ url, reason });
-  if (recentFallbacks.length > 20) recentFallbacks.shift();
+  if (recentFallbacks.length > MAX_RECENT_FALLBACKS) recentFallbacks.shift();
   report('server', url, { reason });
   return fetch(req);
 }
@@ -572,10 +485,6 @@ async function passthrough(req, url, reason) {
 // ---------------------------------------------------------------------------
 // Sources (one per identifier), kept open in an LRU
 // ---------------------------------------------------------------------------
-
-const sources = new Map(); // sourceUrl -> Promise<entry>
-// sourceUrl -> how it is read, e.g. "jp2: ranged, tiled" (shown by IIIFWasm.stats()).
-const sourceModes = new Map();
 
 function getSource(key) {
   let p = sources.get(key);
@@ -586,7 +495,7 @@ function getSource(key) {
   }
   p = openSource(key).catch((e) => ({ passthrough: true, reason: String(e) }));
   sources.set(key, p);
-  while (sources.size > CONFIG.maxOpenSources) {
+  while (sources.size > MAX_OPEN_SOURCES) {
     const [oldKey, oldP] = sources.entries().next().value;
     sources.delete(oldKey);
     oldP.then((e) => e.src && e.src.free()).catch(() => {});
@@ -594,6 +503,10 @@ function getSource(key) {
   return p;
 }
 
+/**
+ * Open a source: `{ url, validator, length, src, inflight }`, or
+ * `{ passthrough: true, reason }` when the server should handle it.
+ */
 async function openSource(url) {
   // PDFs are paged by the server (`file.pdf:page:N`); never fetch them raw.
   if (url.includes(':page:') || /\.pdf([?#]|$)/i.test(url)) {
@@ -605,35 +518,25 @@ async function openSource(url) {
   const length = Number(validator.slice(validator.lastIndexOf('|') + 1)) || null;
   const entry = { url, inflight: new Map(), validator, length, src: null };
 
-  const first = await fetchRange(entry, 0, FIRST_READ, true);
-  const total = first.total;
+  const first = await fetchFirst(entry);
   const kind = wasm.sniffFormat(first.bytes.subarray(0, 32));
-  log('open', url, kind, total, 'bytes');
-
+  log('open', url, kind, first.total, 'bytes');
   if (!wasm.canDecode(kind)) return { passthrough: true, reason: `format ${kind}` };
 
-  if (wasm.supportsRanges(kind) && total > first.bytes.byteLength) {
-    entry.src = wasm.IiifSource.ranged(total, CONFIG.maxPixels);
-    entry.src.addRange(0, first.bytes);
-    const opened = await renderWithData(entry, null);
-    const status = opened.status;
-    const reason = `${status}: ${opened.message}`;
-    opened.free();
-    if (status === 'ok') {
+  if (wasm.supportsRanges(kind) && first.total > first.bytes.byteLength) {
+    const opened = await openRanged(entry, first);
+    if (opened.status === STATUS.OK) {
       sourceModes.set(url, `${kind}: ranged, ${entry.src.mode}`);
       return entry;
     }
-    entry.src.free();
-    entry.src = null;
     // A JP2 without a tile-part index: download it whole (below).
-    if (status !== 'whole') return { passthrough: true, reason };
-    log('whole', url, reason);
+    if (opened.status !== STATUS.WHOLE) return { passthrough: true, reason: `${opened.status}: ${opened.message}` };
+    log('whole', url, opened.message);
   }
 
   // Formats that need the whole file.
-  if (total > CONFIG.maxSourceBytes) return { passthrough: true, reason: `source too large (${total} bytes)` };
-  let bytes = first.bytes;
-  if (total > bytes.byteLength) bytes = await fetchWhole(entry, first.bytes);
+  if (first.total > CONFIG.maxSourceBytes) return { passthrough: true, reason: `source too large (${first.total} bytes)` };
+  const bytes = first.total > first.bytes.byteLength ? await fetchWhole(entry, first.bytes) : first.bytes;
   try {
     entry.src = wasm.IiifSource.fromBytes(bytes, CONFIG.maxPixels);
   } catch (e) {
@@ -643,30 +546,40 @@ async function openSource(url) {
   return entry;
 }
 
+/** Parse a ranged source's headers. On anything but "ok", `entry.src` is left empty. */
+async function openRanged(entry, first) {
+  entry.src = wasm.IiifSource.ranged(first.total, CONFIG.maxPixels);
+  entry.src.addRange(0, first.bytes);
+  const opened = await renderWithData(entry, null);
+  if (opened.status !== STATUS.OK) {
+    entry.src.free();
+    entry.src = null;
+  }
+  return opened;
+}
+
 /**
- * Run `render(params)` (or `open()` when params is null), fetching any byte
- * ranges the decoder asks for, until it produces a final outcome.
+ * Run `render(params)` (or `open()` when params is null), fetching the byte
+ * ranges the decoder asks for, until it produces a final outcome (see readOutcome).
  */
 async function renderWithData(entry, params) {
-  for (let round = 0; round < 64; round++) {
-    const out = params === null ? entry.src.open() : entry.src.render(params);
-    if (out.status !== 'need') return out;
-    const flat = Array.from(out.ranges);
-    out.free();
-    const ranges = [];
-    for (let i = 0; i + 1 < flat.length; i += 2) ranges.push([flat[i], flat[i + 1]]);
-    await fetchRanges(entry, ranges);
+  for (let round = 0; round < MAX_ROUND_TRIPS; round++) {
+    const out = readOutcome(params === null ? entry.src.open() : entry.src.render(params));
+    if (out.status !== STATUS.NEED) return out;
+    await fetchRanges(entry, out.ranges);
   }
   throw new Error('too many data round trips');
 }
 
 // ---------------------------------------------------------------------------
-// Byte fetching: Cache API first, then HTTP Range requests (coalesced)
+// Byte fetching: Cache API first, then HTTP Range requests
 // ---------------------------------------------------------------------------
 
-const rangeKey = (entry, a, b) => `${entry.url}?iiif-wasm-range=${a}-${b}&v=${encodeURIComponent(entry.validator)}`;
+/** Cache API key for bytes of a source, tied to its validator so a changed master is never mixed with stale bytes. */
+const sourceKey = (entry, what) => `${entry.url}?iiif-wasm-${what}&v=${encodeURIComponent(entry.validator)}`;
+const validatorKey = (url) => `${url}?iiif-wasm-validator`;
 
-/** Last-Modified/Content-Length validator; cached ranges are keyed by it so a changed master is never mixed with stale bytes. */
+/** ETag/Last-Modified/Content-Length of a source, or the last one seen when offline. */
 async function sourceValidator(url) {
   try {
     const res = await fetch(url, { method: 'HEAD' });
@@ -674,26 +587,35 @@ async function sourceValidator(url) {
     return [res.headers.get('etag'), res.headers.get('last-modified'), res.headers.get('content-length')].join('|');
   } catch (e) {
     if (e instanceof TypeError) {
-      // Offline: fall back to the last validator we saw.
-      const meta = await (await caches.open(META_CACHE)).match(`${url}?iiif-wasm-validator`);
+      const meta = await (await caches.open(META_CACHE)).match(validatorKey(url));
       if (meta) return meta.text();
     }
     throw e;
   }
 }
 
-async function rememberValidator(entry) {
-  const meta = await caches.open(META_CACHE);
-  await meta.put(`${entry.url}?iiif-wasm-validator`, new Response(entry.validator));
+/** The first bytes of a source and its total size: `{ bytes, total }`. Remembers the validator for offline use. */
+async function fetchFirst(entry) {
+  const cache = await caches.open(SOURCE_CACHE);
+  const key = sourceKey(entry, `range=0-${FIRST_READ}`);
+  const [hit, meta] = await Promise.all([cache.match(key), cache.match(`${key}&meta`)]);
+  if (hit && meta) return { bytes: new Uint8Array(await hit.arrayBuffer()), total: Number(await meta.text()) };
+  const got = await rangeRequest(entry, 0, FIRST_READ);
+  Promise.all([
+    cache.put(key, new Response(got.bytes.slice())),
+    cache.put(`${key}&meta`, new Response(String(got.total))),
+    caches.open(META_CACHE).then((m) => m.put(validatorKey(entry.url), new Response(entry.validator))),
+  ]).catch(() => {});
+  return got;
 }
 
-/** Fetch the byte ranges `[start, end)` the decoder asked for (already merged by it). */
+/** Fetch the byte ranges `[start, end)` the decoder asked for (already merged by it) into the source. */
 async function fetchRanges(entry, ranges) {
   await Promise.all(
     ranges.map(([a, b]) => {
       const key = `${a}-${b}`;
       if (!entry.inflight.has(key)) {
-        const p = fetchRange(entry, a, b, false)
+        const p = fetchRange(entry, a, b)
           .then(({ bytes, offset }) => entry.src && entry.src.addRange(offset, bytes))
           .finally(() => entry.inflight.delete(key));
         entry.inflight.set(key, p);
@@ -703,34 +625,20 @@ async function fetchRanges(entry, ranges) {
   );
 }
 
-/**
- * Fetch bytes `[a, b)`, Cache API first. The first read of a source also
- * records the file's total size. Returns { bytes, total, offset }.
- */
-async function fetchRange(entry, a, b, isFirst) {
+/** Bytes `[a, b)`, Cache API first: `{ bytes, offset }`. */
+async function fetchRange(entry, a, b) {
   const cache = await caches.open(SOURCE_CACHE);
-  const key = rangeKey(entry, a, b);
+  const key = sourceKey(entry, `range=${a}-${b}`);
   const hit = await cache.match(key);
-  const meta = isFirst ? await cache.match(`${key}&meta`) : null;
-  if (hit && (!isFirst || meta)) {
-    return { bytes: new Uint8Array(await hit.arrayBuffer()), total: meta ? Number(await meta.text()) : entry.length, offset: a };
-  }
+  if (hit) return { bytes: new Uint8Array(await hit.arrayBuffer()), offset: a };
   const got = await rangeRequest(entry, a, b);
-  const puts = [];
-  if (got.offset === a) puts.push(cache.put(key, new Response(got.bytes.slice())));
-  if (isFirst) {
-    puts.push(cache.put(`${key}&meta`, new Response(String(got.total))));
-    puts.push(rememberValidator(entry));
-  }
-  Promise.all(puts).catch(() => {});
+  if (got.offset === a) cache.put(key, new Response(got.bytes.slice())).catch(() => {});
   return got;
 }
 
-/** One HTTP Range request for `[start, end)`. Returns { bytes, total, offset }. */
+/** One HTTP Range request for `[start, end)`: `{ bytes, total, offset }`. */
 async function rangeRequest(entry, start, end) {
-  const res = await fetch(entry.url, { headers: { Range: `bytes=${start}-${end - 1}` } });
-  stats.rangeRequests++;
-  if (!res.ok) throw new Error(`source ${res.status}`);
+  const res = await fetchCounted(entry.url, `bytes=${start}-${end - 1}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
   stats.sourceBytes += bytes.byteLength;
   if (res.status !== 206) {
@@ -755,15 +663,13 @@ async function rangeRequest(entry, start, end) {
  */
 async function fetchWhole(entry, head) {
   const cache = await caches.open(SOURCE_CACHE);
-  const key = `${entry.url}?iiif-wasm-whole&v=${encodeURIComponent(entry.validator)}`;
+  const key = sourceKey(entry, 'whole');
   const hit = await cache.match(key);
   if (hit) return new Uint8Array(await hit.arrayBuffer());
-  const res = await fetch(entry.url, { headers: { Range: `bytes=${head.byteLength}-` } });
-  if (!res.ok) throw new Error(`source ${res.status}`);
+  const res = await fetchCounted(entry.url, `bytes=${head.byteLength}-`);
   const rest = new Uint8Array(await res.arrayBuffer());
-  stats.rangeRequests++;
   stats.sourceBytes += rest.byteLength;
-  let buf = rest;
+  let buf = rest; // a 200 is the whole file
   if (res.status === 206) {
     buf = new Uint8Array(head.byteLength + rest.byteLength);
     buf.set(head, 0);
@@ -773,13 +679,21 @@ async function fetchWhole(entry, head) {
   return buf;
 }
 
+/** GET `url` with a Range header, counted in the stats; throws unless it succeeded. */
+async function fetchCounted(url, range) {
+  const res = await fetch(url, { headers: { Range: range } });
+  stats.rangeRequests++;
+  if (!res.ok) throw new Error(`source ${res.status}`);
+  return res;
+}
+
 // ---------------------------------------------------------------------------
 // Tile cache size control (the Cache API has no eviction of its own)
 // ---------------------------------------------------------------------------
 
 let putsSinceTrim = 0;
 async function trimTileCache() {
-  if (++putsSinceTrim < 100) return;
+  if (++putsSinceTrim < TRIM_EVERY) return;
   putsSinceTrim = 0;
   const cache = await caches.open(TILE_CACHE);
   const keys = await cache.keys(); // insertion order
