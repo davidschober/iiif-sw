@@ -22,7 +22,7 @@ use wasm_bindgen::prelude::*;
 
 use error::Error;
 use source::{Source, sniff};
-use store::{BLOCK_SIZE, SharedStore, Store};
+use store::{SharedStore, Store};
 
 pub const DEFAULT_MAX_PIXELS: u64 = 40_000_000;
 
@@ -50,18 +50,11 @@ pub fn supports_ranges(kind: &str) -> bool {
     kind == "tiff" || (kind == "jp2" && cfg!(feature = "jp2"))
 }
 
-/// Size in bytes of the blocks requested via `Outcome.blocks`.
-#[wasm_bindgen(js_name = blockSize)]
-pub fn block_size() -> u32 {
-    BLOCK_SIZE as u32
-}
-
 /// Result of `open()` / `render()`.
 ///
 /// `status` is one of:
 /// - `"ok"`: `takeBytes()` holds the encoded image, `contentType` its MIME type
-/// - `"need"`: fetch the byte blocks listed in `blocks` (`addBlocks()`) and the
-///   byte ranges listed in `ranges` (`addRange()`), then retry
+/// - `"need"`: fetch the byte ranges listed in `ranges` (`addRange()`), then retry
 /// - `"whole"`: this ranged source must be downloaded whole and reopened with
 ///   `fromBytes()` (a JPEG 2000 without a tile-part index)
 /// - `"fallback"`: valid request this module won't handle, ask the server
@@ -71,7 +64,6 @@ pub fn block_size() -> u32 {
 pub struct Outcome {
     status: String,
     message: String,
-    blocks: Vec<u32>,
     ranges: Vec<f64>,
     bytes: Vec<u8>,
     content_type: String,
@@ -88,10 +80,6 @@ impl Outcome {
     #[wasm_bindgen(getter)]
     pub fn message(&self) -> String {
         self.message.clone()
-    }
-    #[wasm_bindgen(getter)]
-    pub fn blocks(&self) -> Vec<u32> {
-        self.blocks.clone()
     }
     /// Byte ranges as a flat list `[start, end, start, end, ...]` (end exclusive).
     #[wasm_bindgen(getter)]
@@ -122,7 +110,6 @@ impl Outcome {
         Self {
             status: "ok".into(),
             message: String::new(),
-            blocks: vec![],
             ranges: vec![],
             bytes,
             content_type: content_type.into(),
@@ -137,27 +124,17 @@ impl Outcome {
 
     fn from_error(e: Error) -> Self {
         let mut ranges = vec![];
-        let (status, blocks, message) = match e {
-            Error::NeedData { blocks, ranges: r } => {
-                let m = format!("need {} block(s), {} range(s)", blocks.len(), r.len());
+        let (status, message) = match e {
+            Error::NeedData { ranges: r } => {
                 ranges = r.iter().flat_map(|&(a, b)| [a as f64, b as f64]).collect();
-                ("need", blocks.iter().map(|&b| b as u32).collect(), m)
+                ("need", format!("need {} range(s)", r.len()))
             }
-            Error::Whole(m) => ("whole", vec![], m),
-            Error::Fallback(m) => ("fallback", vec![], m),
-            Error::BadRequest(m) => ("bad_request", vec![], m),
-            Error::Decode(m) => ("error", vec![], m),
+            Error::Whole(m) => ("whole", m),
+            Error::Fallback(m) => ("fallback", m),
+            Error::BadRequest(m) => ("bad_request", m),
+            Error::Decode(m) => ("error", m),
         };
-        Self {
-            status: status.into(),
-            message,
-            blocks,
-            ranges,
-            bytes: vec![],
-            content_type: String::new(),
-            width: 0,
-            height: 0,
-        }
+        Self { status: status.into(), message, ranges, bytes: vec![], content_type: String::new(), width: 0, height: 0 }
     }
 }
 
@@ -197,35 +174,12 @@ impl IiifSource {
         }
     }
 
-    /// Add bytes beginning at block `first_block` (may cover several blocks).
-    #[wasm_bindgen(js_name = addBlocks)]
-    pub fn add_blocks(&mut self, first_block: u32, bytes: &[u8]) {
-        if let Some(store) = &self.store {
-            store.borrow_mut().insert(first_block as u64, bytes);
-        }
-    }
-
     /// Add bytes beginning at any byte offset (answers `Outcome.ranges`).
     #[wasm_bindgen(js_name = addRange)]
     pub fn add_range(&mut self, start: f64, bytes: &[u8]) {
         if let Some(store) = &self.store {
-            store.borrow_mut().insert_at(start as u64, bytes);
+            store.borrow_mut().insert(start as u64, bytes);
         }
-    }
-
-    /// Whether block `index` is already loaded.
-    #[wasm_bindgen(js_name = hasBlock)]
-    pub fn has_block(&self, index: u32) -> bool {
-        match &self.store {
-            Some(s) => s.borrow().has_block(index as u64),
-            None => true,
-        }
-    }
-
-    /// Total number of blocks in a ranged source.
-    #[wasm_bindgen(js_name = blockCount)]
-    pub fn block_count(&self) -> u32 {
-        self.store.as_ref().map(|s| s.borrow().block_count() as u32).unwrap_or(0)
     }
 
     /// Parse headers. For ranged sources this may return `"need"`.

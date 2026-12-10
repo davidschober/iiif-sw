@@ -17,7 +17,7 @@ use tiff::{ColorType, TiffError};
 use crate::error::{Error, Result};
 use crate::source::resize_to;
 use crate::source::tiles::{Placed, TileCache, blit, cmyk_to_rgb, level_rect};
-use crate::store::{NEED_DATA, SharedStore, StoreReader};
+use crate::store::{SharedStore, StoreReader, is_miss};
 
 const CHUNK_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_CHUNK_PIXELS: u64 = 64 * 1024 * 1024;
@@ -57,10 +57,9 @@ pub struct TiffSource {
     jpeg_ycbcr: HashMap<usize, bool>,
 }
 
-/// Map a tiff error to ours, turning "block not loaded" into `NeedData`.
+/// Map a tiff error to ours, turning "bytes not loaded yet" into `NeedData`.
 fn map_err(store: &SharedStore, e: TiffError) -> Error {
-    let need = matches!(&e, TiffError::IoError(io) if io.to_string() == NEED_DATA);
-    if need || store.borrow().has_missing() {
+    if matches!(&e, TiffError::IoError(io) if is_miss(io)) {
         return store.borrow_mut().take_need();
     }
     match e {
@@ -85,7 +84,7 @@ fn supported(color: ColorType) -> bool {
 
 impl TiffSource {
     /// Walk the IFD chain and record every pyramid level. Returns `NeedData`
-    /// while header blocks are still missing.
+    /// while header bytes are still missing.
     pub fn open(store: SharedStore) -> Result<Self> {
         let levels = Self::discover(&store).map_err(|e| map_err(&store, e))?;
         let levels = match levels {
@@ -225,7 +224,7 @@ impl TiffSource {
         let cy1 = (y1 - 1) / level.chunk_h;
 
         // Pass 1: make sure every needed chunk's bytes are present, so all
-        // missing blocks are reported in a single round trip.
+        // missing ranges are reported in a single round trip.
         {
             let mut store = self.store.borrow_mut();
             for cy in cy0..=cy1 {
@@ -235,7 +234,7 @@ impl TiffSource {
                         continue;
                     }
                     if let (Some(&o), Some(&c)) = (level.offsets.get(idx as usize), level.counts.get(idx as usize)) {
-                        store.ensure_range(o, c);
+                        store.need(o, c);
                     }
                 }
             }
@@ -318,7 +317,7 @@ impl TiffSource {
         let mut r = StoreReader::new(self.store.clone());
         use std::io::{Read, Seek, SeekFrom};
         if r.seek(SeekFrom::Start(off)).is_err() || r.read_exact(&mut head).is_err() {
-            self.store.borrow_mut().take_missing();
+            self.store.borrow_mut().forget_missing();
             return fallback;
         }
         let v = jpeg_stream_is_ycbcr(&head).unwrap_or(fallback);

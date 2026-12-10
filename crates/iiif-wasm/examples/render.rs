@@ -4,10 +4,10 @@
 //!
 //! `params` is `{region}/{size}/{rotation}/{quality}.{format}`. With `--ranged`
 //! the file is fed exactly as the Service Worker does with HTTP Range requests
-//! (a 32 KB first read, then the blocks and byte ranges the decoder asks for),
+//! (a 32 KB first read, then the byte ranges the decoder asks for),
 //! and the number of round trips / bytes is printed.
 
-use iiif_wasm::{IiifSource, block_size};
+use iiif_wasm::IiifSource;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -17,7 +17,6 @@ fn main() {
     }
     let data = std::fs::read(&args[1]).expect("read source");
     let ranged = args.iter().any(|a| a == "--ranged");
-    let bs = block_size() as usize;
 
     let t0 = std::time::Instant::now();
     const FIRST_READ: usize = 32 * 1024;
@@ -45,12 +44,6 @@ fn main() {
             break;
         }
         trips += 1;
-        for b in outcome.blocks() {
-            let start = b as usize * bs;
-            let end = (start + bs).min(data.len());
-            src.add_blocks(b, &data[start..end]);
-            fetched += end - start;
-        }
         for pair in outcome.ranges().chunks(2) {
             let (start, end) = (pair[0] as usize, (pair[1] as usize).min(data.len()));
             src.add_range(pair[0], &data[start..end]);

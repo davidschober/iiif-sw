@@ -93,7 +93,7 @@ fn get(store: &mut Store, off: u64, len: u64) -> Result<Vec<u8>> {
         return Ok(v);
     }
     let end = (off + len.max(HEADER_READ_AHEAD)).min(store.len());
-    store.need_bytes(off, end - off);
+    store.need(off, end - off);
     Err(store.take_need())
 }
 
@@ -421,7 +421,7 @@ mod tests {
         assert!(!ix.by_resolution);
 
         let mut sparse = Store::sparse(data.len() as u64);
-        sparse.insert_at(0, &data);
+        sparse.insert(0, &data);
         assert!(matches!(index(&mut sparse, false), Err(Error::Whole(_))));
     }
 
@@ -429,10 +429,9 @@ mod tests {
     fn header_misses_ask_for_byte_ranges() {
         let data = fixture("docks-tlm.jp2");
         let mut s = Store::sparse(data.len() as u64);
-        s.insert_at(0, &data[..40]);
+        s.insert(0, &data[..40]);
         match index(&mut s, false) {
-            Err(Error::NeedData { blocks, ranges }) => {
-                assert!(blocks.is_empty());
+            Err(Error::NeedData { ranges }) => {
                 assert_eq!(ranges[0].0, 40);
             }
             other => panic!("{other:?}"),

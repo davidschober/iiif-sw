@@ -42,7 +42,7 @@ experiment offloads it to the client for any viewer, through a script in the pag
 [ <img> / Mirador / Clover / UV ]
       │ GET {image service}/{region}/{size}/{rotation}/{quality}.{format}
       ▼
-[ Service Worker  web/sw.js ] ── Cache API: rendered tiles + source blocks
+[ Service Worker  web/sw.js ] ── Cache API: rendered tiles + source byte ranges
       │ GET {source URL}   (HTTP Range requests for TIFF and indexed JPEG 2000, whole file otherwise)
       ▼
 [ iiif_wasm  crates/iiif-wasm ] parse → plan → decode → region/size → rotate → quality → encode

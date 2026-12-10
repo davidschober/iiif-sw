@@ -190,7 +190,7 @@ impl Jp2Tiled {
                     continue;
                 }
                 for &(o, l) in self.ix.parts_for(t, r) {
-                    st.need_bytes(o, l);
+                    st.need(o, l);
                 }
             }
             if st.has_missing() {
