@@ -3,9 +3,9 @@
 
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use iiif_core::ImageInfo;
 use iiif_wasm::{IiifSource, can_decode, sniff_format, supports_ranges};
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
 /// A 100x60 PNG, left half red, right half blue. With `alpha` it is RGBA and
 /// the blue half is half transparent; without, it is plain RGB.
@@ -13,7 +13,11 @@ fn png(alpha: bool) -> Vec<u8> {
     let img = RgbaImage::from_fn(100, 60, |x, _| {
         if x < 50 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, if alpha { 128 } else { 255 }]) }
     });
-    let img = if alpha { DynamicImage::ImageRgba8(img) } else { DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(img).to_rgb8()) };
+    let img = if alpha {
+        DynamicImage::ImageRgba8(img)
+    } else {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(img).to_rgb8())
+    };
     let mut out = Cursor::new(vec![]);
     img.write_to(&mut out, ImageFormat::Png).unwrap();
     out.into_inner()

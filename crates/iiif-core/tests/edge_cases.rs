@@ -29,7 +29,10 @@ fn short_and_empty_paths() {
     assert!(parse_path("info.json").is_err());
     assert_eq!(parse_path("/x/info.json"), Ok(IiifPath::Info { identifier: "x".into() }));
     assert_eq!(parse_path("x/"), Ok(IiifPath::Base { identifier: "x".into() }));
-    assert_eq!(parse_path("full/max/0/default.jpg"), Ok(IiifPath::Base { identifier: "full/max/0/default.jpg".into() }));
+    assert_eq!(
+        parse_path("full/max/0/default.jpg"),
+        Ok(IiifPath::Base { identifier: "full/max/0/default.jpg".into() })
+    );
 }
 
 #[test]

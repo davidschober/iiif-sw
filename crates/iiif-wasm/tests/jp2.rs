@@ -66,7 +66,6 @@ fn reduced_renders_agree_with_the_whole_image_path() {
     }
 }
 
-
 #[test]
 fn ranged_requests_stay_within_the_demo_budgets() {
     let data = fixture("docks-tlm.jp2");
