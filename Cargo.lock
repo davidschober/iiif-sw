@@ -144,6 +144,7 @@ dependencies = [
  "hayro-jpeg2000",
  "iiif-core",
  "image",
+ "serde_json",
  "tiff",
  "wasm-bindgen",
 ]
