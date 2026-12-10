@@ -7,8 +7,8 @@ use common::{fixture, in_memory, ranged};
 use iiif_core::Rect;
 use iiif_wasm::source::Source;
 
-/// Share of the file a request may fetch while reads are whole blocks.
-const BLOCK_BUDGET: f64 = 1.10;
+/// Share of the file a request may fetch from this small fixture (see below).
+const BUDGET: f64 = 1.0;
 
 const FIXTURES: [&str; 2] = ["docks-jpeg.tif", "docks-gray-deflate.tif"];
 
@@ -70,21 +70,21 @@ fn ranged_output_matches_in_memory_output() {
     }
 }
 
-/// TIFF reads are rounded up to 256 KB blocks, so on this 350 KB fixture a
-/// request costs about the whole file. These are today's numbers, pinned so a
-/// refactor can't make them worse; reading exact ranges should shrink them.
+/// Header reads fetch aligned 256 KB windows (a multi-GB pyramid has big
+/// offset tables), so on this 350 KB fixture opening it costs the whole file.
+/// What this pins: no byte is ever fetched twice, in at most three round trips.
 #[test]
-fn ranged_requests_stay_within_todays_budgets() {
+fn ranged_requests_never_fetch_a_byte_twice() {
     let data = fixture("docks-jpeg.tif");
     for (label, params, budget) in [
-        ("thumbnail", "full/188,/0/default.jpg", BLOCK_BUDGET),
-        ("one tile, full res", "1024,512,256,256/max/0/default.jpg", BLOCK_BUDGET),
+        ("thumbnail", "full/188,/0/default.jpg", BUDGET),
+        ("one tile, full res", "1024,512,256,256/max/0/default.jpg", BUDGET),
     ] {
         let run = ranged(&data, params);
         assert_eq!(run.status, "ok", "{label}");
         let share = run.share(data.len());
         println!("{label}: {} KB ({:.1}%), {} round trips", run.fetched / 1024, share * 100.0, run.round_trips);
         assert!(share <= budget, "{label}: {:.1}% > {:.0}%", share * 100.0, budget * 100.0);
-        assert!(run.round_trips <= 4, "{label}: {} round trips", run.round_trips);
+        assert!(run.round_trips <= 3, "{label}: {} round trips", run.round_trips);
     }
 }

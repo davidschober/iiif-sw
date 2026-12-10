@@ -4,7 +4,7 @@
  *   [ <img> / OpenSeadragon / Mirador / Clover / UV ]
  *        │ GET {image-service}/{region}/{size}/{rotation}/{quality}.{format}
  *        ▼
- *   [ this Service Worker ] ── Cache API: rendered tiles + source blocks
+ *   [ this Service Worker ] ── Cache API: rendered tiles + source byte ranges
  *        │ GET {source URL}  (HTTP Range for TIFF and tiled JPEG 2000, whole file otherwise)
  *        ▼
  *   [ iiif_wasm (Rust → WebAssembly) ] decode → region → size → rotate → quality → encode
@@ -112,7 +112,7 @@ let wasmBroken = false;
 const wasmReady = wasm_bindgen({ module_or_path: new URL('pkg/iiif_wasm_bg.wasm', BASE).href })
   .then(() => {
     wasm = wasm_bindgen;
-    log('wasm ready, block size', wasm.blockSize());
+    log('wasm ready');
   })
   .catch((e) => {
     wasmBroken = true;
@@ -645,18 +645,17 @@ async function openSource(url) {
 
 /**
  * Run `render(params)` (or `open()` when params is null), fetching any byte
- * blocks the decoder asks for, until it produces a final outcome.
+ * ranges the decoder asks for, until it produces a final outcome.
  */
 async function renderWithData(entry, params) {
   for (let round = 0; round < 64; round++) {
     const out = params === null ? entry.src.open() : entry.src.render(params);
     if (out.status !== 'need') return out;
-    const blocks = Array.from(out.blocks);
     const flat = Array.from(out.ranges);
     out.free();
     const ranges = [];
     for (let i = 0; i + 1 < flat.length; i += 2) ranges.push([flat[i], flat[i + 1]]);
-    await Promise.all([blocks.length && fetchBlocks(entry, blocks), ranges.length && fetchRanges(entry, ranges)]);
+    await fetchRanges(entry, ranges);
   }
   throw new Error('too many data round trips');
 }
@@ -665,10 +664,9 @@ async function renderWithData(entry, params) {
 // Byte fetching: Cache API first, then HTTP Range requests (coalesced)
 // ---------------------------------------------------------------------------
 
-const blockKey = (entry, i) => `${entry.url}?iiif-wasm-block=${i}&v=${encodeURIComponent(entry.validator)}`;
 const rangeKey = (entry, a, b) => `${entry.url}?iiif-wasm-range=${a}-${b}&v=${encodeURIComponent(entry.validator)}`;
 
-/** Last-Modified/Content-Length validator; cached blocks are keyed by it so a changed master is never mixed with stale bytes. */
+/** Last-Modified/Content-Length validator; cached ranges are keyed by it so a changed master is never mixed with stale bytes. */
 async function sourceValidator(url) {
   try {
     const res = await fetch(url, { method: 'HEAD' });
@@ -689,63 +687,7 @@ async function rememberValidator(entry) {
   await meta.put(`${entry.url}?iiif-wasm-validator`, new Response(entry.validator));
 }
 
-async function fetchBlocks(entry, blocks) {
-  const cache = await caches.open(SOURCE_CACHE);
-  const missing = [];
-  await Promise.all(
-    blocks.map(async (i) => {
-      if (entry.inflight.has(i)) return entry.inflight.get(i);
-      const hit = await cache.match(blockKey(entry, i));
-      if (hit) {
-        entry.src.addBlocks(i, new Uint8Array(await hit.arrayBuffer()));
-      } else {
-        missing.push(i);
-      }
-    }),
-  );
-  missing.sort((a, b) => a - b);
-  // Coalesce consecutive blocks into single Range requests.
-  const runs = [];
-  for (const i of missing) {
-    const last = runs[runs.length - 1];
-    if (last && last[1] === i - 1) last[1] = i;
-    else runs.push([i, i]);
-  }
-  await Promise.all(
-    runs.map(([a, b]) => {
-      const p = fetchBlockRange(entry, a, b).then(({ bytes, firstBlock }) => {
-        if (entry.src) entry.src.addBlocks(firstBlock, bytes);
-      });
-      for (let i = a; i <= b; i++) entry.inflight.set(i, p);
-      return p.finally(() => {
-        for (let i = a; i <= b; i++) entry.inflight.delete(i);
-      });
-    }),
-  );
-  // Blocks that were already in flight from another request.
-  await Promise.all(blocks.map((i) => entry.inflight.get(i)).filter(Boolean));
-}
-
-/** Fetch blocks a..b (inclusive). Returns { bytes, firstBlock }. */
-async function fetchBlockRange(entry, a, b) {
-  const BS = wasm.blockSize();
-  const cache = await caches.open(SOURCE_CACHE);
-  const { bytes, total, offset } = await rangeRequest(entry, a * BS, (b + 1) * BS);
-
-  // Store each complete block (and the trailing partial block at EOF).
-  const puts = [];
-  for (let pos = 0; pos < bytes.byteLength; pos += BS) {
-    const i = (offset + pos) / BS;
-    const chunk = bytes.subarray(pos, Math.min(pos + BS, bytes.byteLength));
-    if (chunk.byteLength === BS || offset + pos + chunk.byteLength === total) {
-      puts.push(cache.put(blockKey(entry, i), new Response(chunk.slice())));
-    }
-  }
-  Promise.all(puts).catch(() => {});
-  return { bytes, firstBlock: offset / BS };
-}
-
-/** Fetch the byte ranges `[start, end)` a JP2 asked for (already merged by the decoder). */
+/** Fetch the byte ranges `[start, end)` the decoder asked for (already merged by it). */
 async function fetchRanges(entry, ranges) {
   await Promise.all(
     ranges.map(([a, b]) => {

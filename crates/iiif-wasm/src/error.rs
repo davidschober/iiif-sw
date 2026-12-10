@@ -2,9 +2,8 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum Error {
-    /// The listed blocks (see `store::BLOCK_SIZE`) and byte ranges `[start, end)`
-    /// must be fetched before retrying.
-    NeedData { blocks: Vec<u64>, ranges: Vec<(u64, u64)> },
+    /// The byte ranges `[start, end)` must be fetched before retrying.
+    NeedData { ranges: Vec<(u64, u64)> },
     /// A ranged source this module can only decode once it has the whole file
     /// (e.g. a JPEG 2000 without a TLM index). The Service Worker should download it.
     Whole(String),
@@ -20,9 +19,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NeedData { blocks, ranges } => {
-                write!(f, "need {} block(s), {} range(s)", blocks.len(), ranges.len())
-            }
+            Error::NeedData { ranges } => write!(f, "need {} range(s)", ranges.len()),
             Error::Whole(m) => write!(f, "whole file needed: {m}"),
             Error::Fallback(m) => write!(f, "fallback: {m}"),
             Error::BadRequest(m) => write!(f, "bad request: {m}"),

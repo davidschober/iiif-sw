@@ -1,29 +1,28 @@
 //! Byte storage for a source asset.
 //!
-//! Large sources are never downloaded whole. The Service Worker feeds the
-//! store bytes fetched with HTTP `Range` requests, in two shapes:
+//! Large sources are never downloaded whole. The Service Worker feeds the store
+//! bytes it fetched with HTTP `Range` requests, and the store keeps them as a set
+//! of non-overlapping extents.
 //!
-//! - **Blocks** (`BLOCK_SIZE`, used by TIFF). When the TIFF decoder touches a
-//!   block that isn't loaded yet, the read fails with [`NEED_DATA`] and the block
-//!   index is recorded so JS can fetch it and retry.
-//! - **Byte ranges** (used by JPEG 2000). The JP2 planner knows exactly which
-//!   tile-parts a request needs, which are often a few KB each, so it asks for
-//!   those bytes and nothing else.
-//!
-//! Both land in the same non-overlapping set of extents, so a range can be
-//! served from blocks and the other way round.
+//! When a decoder needs bytes that aren't there yet, the store records the
+//! missing byte ranges and the render returns [`Error::NeedData`]; the worker
+//! fetches exactly those ranges and retries. Sources that know what they need
+//! ahead of time (TIFF tile offsets, JP2 tile-parts) call [`Store::need`]
+//! for every piece first, so one round trip covers a whole request. A read
+//! through [`StoreReader`] that misses (TIFF headers) asks for the rest of the
+//! surrounding [`READ_AHEAD`] window, since header reads come a few bytes at a time.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use crate::error::Error;
 
-pub const BLOCK_SIZE: u64 = 256 * 1024;
-pub const NEED_DATA: &str = "iiif-wasm: need data";
+/// A `StoreReader` miss asks for the aligned window of this size around it.
+pub const READ_AHEAD: u64 = 256 * 1024;
 /// Missing ranges closer than this are fetched as one request.
-pub const RANGE_MERGE_GAP: u64 = 2 * 1024;
+const RANGE_MERGE_GAP: u64 = 2 * 1024;
 
 pub enum Store {
     /// The whole file is in memory.
@@ -34,20 +33,14 @@ pub enum Store {
 
 #[derive(Default)]
 pub struct Sparse {
-    pub len: u64,
+    len: u64,
     /// Non-overlapping extents keyed by start offset.
     extents: BTreeMap<u64, Box<[u8]>>,
-    /// Blocks a TIFF read missed.
-    missing: BTreeSet<u64>,
-    /// Byte ranges `[start, end)` the JP2 planner asked for.
-    missing_ranges: Vec<(u64, u64)>,
+    /// Byte ranges `[start, end)` asked for since the last `take_need`.
+    missing: Vec<(u64, u64)>,
 }
 
 impl Sparse {
-    pub fn new(len: u64) -> Self {
-        Self { len, ..Default::default() }
-    }
-
     /// The extent containing `pos`, as (start, bytes).
     fn extent_at(&self, pos: u64) -> Option<(u64, &[u8])> {
         let (&s, b) = self.extents.range(..=pos).next_back()?;
@@ -63,10 +56,7 @@ impl Sparse {
             pos = s + b.len() as u64;
         }
         for (&s, b) in self.extents.range(pos..) {
-            if pos >= end {
-                break;
-            }
-            if s >= end {
+            if pos >= end || s >= end {
                 break;
             }
             if s > pos {
@@ -80,30 +70,18 @@ impl Sparse {
         out
     }
 
-    fn insert(&mut self, start: u64, data: &[u8]) {
-        if start >= self.len {
-            return;
-        }
-        let end = (start + data.len() as u64).min(self.len);
-        for (gs, ge) in self.gaps(start, end) {
-            let piece = &data[(gs - start) as usize..(ge - start) as usize];
-            self.extents.insert(gs, piece.into());
-        }
-        let filled: Vec<u64> = self
-            .missing
-            .iter()
-            .copied()
-            .filter(|&b| self.gaps(b * BLOCK_SIZE, (b + 1) * BLOCK_SIZE).is_empty())
-            .collect();
-        for b in filled {
-            self.missing.remove(&b);
-        }
+    /// Record the gaps in `[start, end)`. Returns true if there were none.
+    fn need(&mut self, start: u64, end: u64) -> bool {
+        let gaps = self.gaps(start, end);
+        let present = gaps.is_empty();
+        self.missing.extend(gaps);
+        present
     }
 }
 
 impl Store {
     pub fn sparse(len: u64) -> Self {
-        Store::Sparse(Sparse::new(len))
+        Store::Sparse(Sparse { len, ..Default::default() })
     }
 
     pub fn len(&self) -> u64 {
@@ -117,24 +95,17 @@ impl Store {
         matches!(self, Store::Full(_))
     }
 
-    pub fn block_count(&self) -> u64 {
-        self.len().div_ceil(BLOCK_SIZE)
-    }
-
-    /// Insert bytes starting at a block boundary. May span several blocks.
-    pub fn insert(&mut self, first_block: u64, data: &[u8]) {
-        self.insert_at(first_block * BLOCK_SIZE, data);
-    }
-
-    /// Insert bytes starting at any offset.
-    pub fn insert_at(&mut self, start: u64, data: &[u8]) {
-        if let Store::Sparse(s) = self {
-            s.insert(start, data);
+    /// Add bytes starting at `start`. Bytes already present are kept.
+    pub fn insert(&mut self, start: u64, data: &[u8]) {
+        let Store::Sparse(s) = self else { return };
+        if start >= s.len {
+            return;
         }
-    }
-
-    pub fn has_block(&self, b: u64) -> bool {
-        self.has_bytes(b * BLOCK_SIZE, BLOCK_SIZE)
+        let end = (start + data.len() as u64).min(s.len);
+        for (gs, ge) in s.gaps(start, end) {
+            let piece = &data[(gs - start) as usize..(ge - start) as usize];
+            s.extents.insert(gs, piece.into());
+        }
     }
 
     pub fn has_bytes(&self, start: u64, len: u64) -> bool {
@@ -144,33 +115,11 @@ impl Store {
         }
     }
 
-    /// TIFF: record the blocks a byte range needs. Returns true if all of it is present.
-    pub fn ensure_range(&mut self, start: u64, len: u64) -> bool {
-        if len == 0 || self.has_bytes(start, len) {
-            return true;
-        }
-        let first = start / BLOCK_SIZE;
-        let last = (start + len - 1) / BLOCK_SIZE;
-        for b in first..=last {
-            if !self.has_block(b) {
-                if let Store::Sparse(s) = self {
-                    s.missing.insert(b);
-                }
-            }
-        }
-        false
-    }
-
-    /// JP2: record that exactly `[start, start+len)` is needed. Returns true if present.
-    pub fn need_bytes(&mut self, start: u64, len: u64) -> bool {
+    /// Record that `[start, start+len)` is needed. Returns true if it is all present.
+    pub fn need(&mut self, start: u64, len: u64) -> bool {
         match self {
             Store::Full(_) => true,
-            Store::Sparse(s) => {
-                let gaps = s.gaps(start, start + len);
-                let ok = gaps.is_empty();
-                s.missing_ranges.extend(gaps);
-                ok
-            }
+            Store::Sparse(s) => s.need(start, start + len),
         }
     }
 
@@ -183,8 +132,7 @@ impl Store {
         match self {
             Store::Full(v) => Some(v[start as usize..end as usize].to_vec()),
             Store::Sparse(s) => {
-                if !s.gaps(start, end).is_empty() {
-                    s.missing_ranges.extend(s.gaps(start, end));
+                if !s.need(start, end) {
                     return None;
                 }
                 let mut out = Vec::with_capacity((end - start) as usize);
@@ -201,69 +149,73 @@ impl Store {
         }
     }
 
-    pub fn take_missing(&mut self) -> Vec<u64> {
-        match self {
-            Store::Full(_) => Vec::new(),
-            Store::Sparse(s) => std::mem::take(&mut s.missing).into_iter().collect(),
-        }
+    pub fn has_missing(&self) -> bool {
+        matches!(self, Store::Sparse(s) if !s.missing.is_empty())
     }
 
-    /// Missing byte ranges, sorted and merged across small gaps.
-    pub fn take_missing_ranges(&mut self) -> Vec<(u64, u64)> {
-        let Store::Sparse(s) = self else {
-            return Vec::new();
+    /// Everything asked for so far, sorted and merged across small gaps, as an
+    /// error for the caller to return.
+    pub fn take_need(&mut self) -> Error {
+        let mut ranges = match self {
+            Store::Full(_) => Vec::new(),
+            Store::Sparse(s) => std::mem::take(&mut s.missing),
         };
-        let mut v = std::mem::take(&mut s.missing_ranges);
-        v.sort_unstable();
-        let mut out: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in v {
-            match out.last_mut() {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in ranges {
+            match merged.last_mut() {
                 Some(last) if a <= last.1 + RANGE_MERGE_GAP => last.1 = last.1.max(b),
-                _ => out.push((a, b)),
+                _ => merged.push((a, b)),
             }
         }
-        out
+        Error::NeedData { ranges: merged }
     }
 
-    pub fn has_missing(&self) -> bool {
-        matches!(self, Store::Sparse(s) if !s.missing.is_empty() || !s.missing_ranges.is_empty())
-    }
-
-    /// Everything missing so far, as an error for the caller to return.
-    pub fn take_need(&mut self) -> Error {
-        Error::NeedData { blocks: self.take_missing(), ranges: self.take_missing_ranges() }
+    /// Drop what was asked for (a speculative read that may fail quietly).
+    pub fn forget_missing(&mut self) {
+        if let Store::Sparse(s) = self {
+            s.missing.clear();
+        }
     }
 
     fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Store::Full(v) => {
-                if pos >= v.len() as u64 {
-                    return Ok(0);
-                }
-                let start = pos as usize;
-                let n = buf.len().min(v.len() - start);
-                buf[..n].copy_from_slice(&v[start..start + n]);
-                Ok(n)
-            }
+        let bytes = match self {
+            Store::Full(v) => v.get(pos as usize..).unwrap_or_default(),
             Store::Sparse(s) => {
                 if pos >= s.len {
                     return Ok(0);
                 }
                 match s.extent_at(pos) {
-                    Some((es, block)) => {
-                        let off = (pos - es) as usize;
-                        let n = buf.len().min(block.len() - off);
-                        buf[..n].copy_from_slice(&block[off..off + n]);
-                        Ok(n)
-                    }
+                    Some((es, b)) => &b[(pos - es) as usize..],
                     None => {
-                        s.missing.insert(pos / BLOCK_SIZE);
-                        Err(io::Error::other(NEED_DATA))
+                        let window = pos - pos % READ_AHEAD;
+                        s.need(window, window + READ_AHEAD);
+                        return Err(io::Error::other(Miss));
                     }
                 }
             }
-        }
+        };
+        let n = buf.len().min(bytes.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
     }
+}
+
+/// The error a [`StoreReader`] read returns when its bytes aren't loaded yet.
+#[derive(Debug)]
+struct Miss;
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bytes not loaded yet")
+    }
+}
+
+impl std::error::Error for Miss {}
+
+/// Whether an I/O error is a [`StoreReader`] miss (fetch and retry), not a real failure.
+pub fn is_miss(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Miss>())
 }
 
 pub type SharedStore = Rc<RefCell<Store>>;
@@ -308,54 +260,90 @@ impl Seek for StoreReader {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sparse_reads_signal_missing_blocks() {
-        let len = BLOCK_SIZE * 2 + 10;
-        let store = Rc::new(RefCell::new(Store::sparse(len)));
-        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        store.borrow_mut().insert(0, &data[..BLOCK_SIZE as usize]);
+    fn data(len: u64) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
 
-        let mut r = StoreReader::new(store.clone());
-        r.seek(SeekFrom::Start(BLOCK_SIZE - 4)).unwrap();
-        let mut buf = [0u8; 8];
-        let err = r.read_exact(&mut buf).unwrap_err();
-        assert_eq!(err.to_string(), NEED_DATA);
-        assert_eq!(store.borrow_mut().take_missing(), vec![1]);
-
-        // Insert the remaining two blocks in one go (last one is short).
-        store.borrow_mut().insert(1, &data[BLOCK_SIZE as usize..]);
-        r.seek(SeekFrom::Start(BLOCK_SIZE - 4)).unwrap();
-        r.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf[..], &data[(BLOCK_SIZE - 4) as usize..(BLOCK_SIZE + 4) as usize]);
-        assert!(store.borrow().has_block(2));
+    fn need(store: &mut Store) -> Vec<(u64, u64)> {
+        match store.take_need() {
+            Error::NeedData { ranges } => ranges,
+            e => panic!("{e}"),
+        }
     }
 
     #[test]
-    fn byte_ranges_overlap_blocks_and_merge() {
-        let len = BLOCK_SIZE * 2;
-        let data: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+    fn a_reader_miss_asks_for_the_rest_of_its_window() {
+        let len = READ_AHEAD * 2 + 10;
+        let data = data(len);
+        let store = Rc::new(RefCell::new(Store::sparse(len)));
+        store.borrow_mut().insert(0, &data[..1000]);
+
+        let mut r = StoreReader::new(store.clone());
+        r.seek(SeekFrom::Start(996)).unwrap();
+        let mut buf = [0u8; 8];
+        let err = r.read_exact(&mut buf).unwrap_err();
+        assert!(is_miss(&err), "{err}");
+        assert!(!is_miss(&io::Error::other("something else")));
+        // Only the gap: the first 1000 bytes are not fetched again.
+        assert_eq!(need(&mut store.borrow_mut()), vec![(1000, READ_AHEAD)]);
+
+        store.borrow_mut().insert(1000, &data[1000..]);
+        r.seek(SeekFrom::Start(996)).unwrap();
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &data[996..1004]);
+        // The last window is short.
+        r.seek(SeekFrom::End(-4)).unwrap();
+        let mut tail = vec![];
+        r.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, &data[len as usize - 4..]);
+    }
+
+    #[test]
+    fn ranges_overlap_and_merge() {
+        let len = 20_000;
+        let data = data(len);
         let mut s = Store::sparse(len);
         // A short first read, then two overlapping ranges.
-        s.insert_at(0, &data[..1000]);
-        s.insert_at(5000, &data[5000..6000]);
-        s.insert_at(5500, &data[5500..9000]);
-        assert!(s.has_bytes(0, 1000));
-        assert!(s.has_bytes(5000, 4000));
-        assert!(!s.has_block(0));
+        s.insert(0, &data[..1000]);
+        s.insert(5000, &data[5000..6000]);
+        s.insert(5500, &data[5500..9000]);
+        assert!(s.has_bytes(0, 1000) && s.has_bytes(5000, 4000) && !s.has_bytes(0, 1001));
         assert_eq!(s.read_bytes(5200, 3000).unwrap(), data[5200..8200].to_vec());
 
         // Gaps only: [1000,5000) and [9000,10000). They are 4 KB apart, so stay separate.
         assert!(s.read_bytes(500, 9500).is_none());
-        assert_eq!(s.take_missing_ranges(), vec![(1000, 5000), (9000, 10000)]);
+        assert_eq!(need(&mut s), vec![(1000, 5000), (9000, 10000)]);
 
-        // Close ranges merge.
-        s.need_bytes(20_000, 100);
-        s.need_bytes(21_000, 100);
-        assert_eq!(s.take_missing_ranges(), vec![(20_000, 21_100)]);
+        // Close ranges merge; asking twice for the same bytes asks once.
+        s.need(12_000, 100);
+        s.need(13_000, 100);
+        s.need(12_000, 100);
+        assert_eq!(need(&mut s), vec![(12_000, 13_100)]);
+        assert!(!s.has_missing());
 
-        // A block insert fills the remaining holes in block 0 without duplicating extents.
-        s.insert(0, &data[..BLOCK_SIZE as usize]);
-        assert!(s.has_block(0));
-        assert_eq!(s.read_bytes(0, BLOCK_SIZE).unwrap(), data[..BLOCK_SIZE as usize].to_vec());
+        // Filling everything leaves one copy of each byte.
+        s.insert(0, &data);
+        assert_eq!(s.read_bytes(0, len).unwrap(), data);
+    }
+
+    #[test]
+    fn requests_past_the_end_are_clamped() {
+        let mut s = Store::sparse(100);
+        s.insert(90, &[7; 50]);
+        assert_eq!(s.read_bytes(95, 50).unwrap(), vec![7; 5]);
+        s.insert(200, &[1]); // ignored
+        assert!(s.need(150, 10), "nothing to fetch past the end");
+        assert!(s.read_bytes(150, 10).is_none());
+        let mut full = Store::Full(vec![1, 2, 3]);
+        assert_eq!(full.read_bytes(1, 10).unwrap(), vec![2, 3]);
+        assert!(full.need(0, 1000) && !full.has_missing());
+    }
+
+    #[test]
+    fn forgetting_drops_what_was_asked_for() {
+        let mut s = Store::sparse(100);
+        s.need(0, 10);
+        s.forget_missing();
+        assert!(!s.has_missing());
     }
 }

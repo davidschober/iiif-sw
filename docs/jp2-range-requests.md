@@ -163,10 +163,11 @@ How it differs from the plan above:
 - **Byte ranges, not blocks.** The docks fixture's tile-parts are 1–15 KB, so 256 KB blocks would fetch most
   of the file for any request. The store now holds arbitrary non-overlapping extents. A JP2 asks for exact
   `[start, end)` ranges (`Outcome.ranges`, answered with `addRange()`), merged when under 2 KB apart. TIFF
-  still asks for blocks, and both share the same extents.
+  now asks the same way: exact ranges for tiles, and the rest of an aligned 256 KB window when a header read
+  misses (blocks were removed in the simplification refactor).
 - **A 32 KB first read** for every source (was one 256 KB block). It identifies the file and usually holds the
   whole JP2 main header. A header that runs past it (Kakadu's TLM for 6,120 parts is 37 KB) costs one more
-  round trip, read 64 KB ahead. TIFF asks for whatever blocks it still needs.
+  round trip, read 64 KB ahead. TIFF asks for whatever header bytes it still needs.
 - **One tile per decode.** Instead of one sub-codestream for a rectangle of tiles, every JP2 tile is decoded on
   its own (SIZ rewritten to that tile), cached (128 MB of decoded tiles per source), and stitched into the
   region. Memory is bounded by one tile, and neighbouring requests reuse decodes. Stitching is exact, because
