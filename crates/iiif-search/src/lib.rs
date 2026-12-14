@@ -18,6 +18,8 @@ mod presentation;
 mod query;
 pub mod response;
 mod vtt;
+#[cfg(feature = "wasm")]
+mod wasm;
 
 use serde::{Deserialize, Serialize};
 
