@@ -237,8 +237,10 @@ fn search1_response() {
     let index = glamscribe();
     let hits = index.search(&Query::parse("bearer"));
     let url = format!("{SEARCH}?q=bearer");
-    let r = response::search1(&index, &hits, &Page { url: &url, page: 0, ignored: &[] });
+    let ignored = vec!["user".to_string()];
+    let r = response::search1(&index, &hits, &Page { url: &url, page: 0, ignored: &ignored });
     assert_eq!(r["@type"], "sc:AnnotationList");
+    assert_eq!(r["within"]["ignored"], json!(["user"]));
     assert_eq!(r["within"]["total"], 1);
     assert_eq!(r["resources"][0]["on"], format!("{CANVAS}#xywh=1007,257,3864,1088"));
     assert_eq!(r["resources"][0]["resource"]["chars"], "bearer");

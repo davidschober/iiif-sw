@@ -24,6 +24,12 @@
  *                 the worker's own directory if the server doesn't allow it; the shim's
  *                 directory when data-sw is used, e.g. a GitHub Pages project path)
  *   data-max-pixels="40000000"
+ *   data-search="all"       IIIF Content Search answered in the browser (docs/search-service.md):
+ *                 all     (default) services with the iiif-sw search profile, and other advertised
+ *                         search services too (falling back to their server on any failure)
+ *                 client  only services with the iiif-sw search profile (keep your search server)
+ *                 off     no search: the worker only handles tiles
+ *   data-tiles="off"        no client-side tile rendering (search only; the image WASM isn't loaded)
  *   data-no-discover        don't fetch info.json looking for source files
  *   data-debug              verbose console logging in the worker
  *   data-badge              show a small live status panel (WASM / cache / server counts)
@@ -46,6 +52,8 @@
   if (ds.maxPixels) swUrl.searchParams.set('maxPixels', ds.maxPixels);
   if ('noDiscover' in ds) swUrl.searchParams.set('discover', '0');
   if ('debug' in ds) swUrl.searchParams.set('debug', '1');
+  if (ds.search) swUrl.searchParams.set('search', ds.search);
+  if (ds.tiles) swUrl.searchParams.set('tiles', ds.tiles);
   // A worker may only control paths at or below its own directory unless the
   // server sends `Service-Worker-Allowed` (rust-iiif does; GitHub Pages can't).
   // Default: the whole origin for the bundled worker, the shim's directory for data-sw.
@@ -133,7 +141,7 @@
     setEnabled: (value) => send({ type: 'set-enabled', value }),
     /** Drop all cached tiles and source bytes. */
     clearCache: () => send({ type: 'clear' }),
-    /** Subscribe to per-tile events: { kind: 'wasm'|'cache'|'server'|'badRequest', url, ms, stats }. */
+    /** Subscribe to per-request events: { kind: 'wasm'|'cache'|'server'|'badRequest'|'search'|'errors', url, ms, stats }. */
     onTile: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
     /** Add source templates at runtime: [{ prefix, source, static }]. */
     configure: (templates) => send({ type: 'configure', templates }),
@@ -182,7 +190,8 @@
     };
     const paint = (s) => {
       if (!s) return;
-      $('counts').textContent = `wasm ${s.wasm || 0} · cache ${s.cache || 0} · server ${s.server || 0}`;
+      $('counts').textContent =
+        `wasm ${s.wasm || 0} · cache ${s.cache || 0} · server ${s.server || 0}` + (s.search ? ` · search ${s.search}` : '');
     };
     api.ready.then(async (r) => {
       if (!r.active) {

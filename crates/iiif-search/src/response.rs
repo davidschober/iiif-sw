@@ -134,7 +134,7 @@ pub fn search1(index: &Index, hits: &[Hit], page: &Page) -> Value {
         out["prev"] = json!(page.url_of(current - 1));
     }
     if !page.ignored.is_empty() {
-        out["ignored"] = json!(page.ignored);
+        out["within"]["ignored"] = json!(page.ignored); // Search 1.0 reports it in `within`
     }
     out
 }
