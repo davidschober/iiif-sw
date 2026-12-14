@@ -36,6 +36,11 @@ change, unless a manifest advertises a client-only search service (the iiif-sw s
 0.3.0 leaves those alone, so their search stops working. Sites can keep 0.4.0 and set
 `data-search="off"` to get 0.3.0's behaviour.
 
+0.4.0's `register.js` also registers the worker with `updateViaCache: 'none'`, so update checks
+fetch `sw.js` and the scripts it imports past the HTTP cache. Before, a new `sw.js` could start
+with the previous release's `sw-lib.js` still cached (seen while testing: search failed until the
+cache expired). The first 0.4.0 page load re-registers and fixes this for that visitor.
+
 Rolling back past 0.2.3 means pinning 0.2.2
 (`c3764c54454ec385a256e5749b7e3cb29dcbab1c0bb4600f23f6bf4c740693f5`, url
 `https://github.com/davidschober/iiif-sw/releases/download/v0.2.2/iiif-sw-0.2.2.tar.gz`)

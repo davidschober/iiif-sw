@@ -42,8 +42,11 @@ answers that one too (below).
 
 You don't need to change anything. In its default mode the worker also answers ordinary
 `SearchService1` / `SearchService2` services (glamscribe.com's, for example) from the
-manifest's text, and only falls back to your server if that fails. Sites that want your server to
-keep answering set `data-search="client"` (below).
+manifest's text. It falls back to your server if that fails, or if it finds no text of the book
+itself (only the label and metadata): your server may index text the manifest doesn't link to,
+or that the page can't fetch (no CORS). Sites that want your server to keep answering set
+`data-search="client"` (below). Locally answered results can differ a little from your server's:
+there's no stemming, for example.
 
 ## What gets searched
 
@@ -110,7 +113,7 @@ A request the worker doesn't recognise goes to the network unchanged.
 
 | Setting | Behaviour |
 | :--- | :--- |
-| `data-search="all"` (default) | Answers services with this profile, and other advertised search services, which fall back to their server on any failure |
+| `data-search="all"` (default) | Answers services with this profile, and other advertised search services, which fall back to their server on any failure or when no page text is found |
 | `data-search="client"` | Answers only services with this profile; search servers are left alone |
 | `data-search="off"` | No search: the worker doesn't touch `fetch()`/XHR requests at all |
 | `data-tiles="off"` | Search only: no tile rendering, and the image WASM isn't downloaded |

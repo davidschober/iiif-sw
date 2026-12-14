@@ -164,6 +164,18 @@ test('searchRequest reads q, page, min and unsupported parameters', () => {
   assert.equal(lib.routeKey('not a url'), null);
 });
 
+test('hasPageText: label and metadata alone are not the book', () => {
+  const c = 'https://x/canvas/1';
+  const label = { id: 'https://x/manifest/label', canvas: c, target: c, text: 'A book', words: [] };
+  const meta = { id: `${c}/metadata/0`, canvas: c, target: c, text: 'Author', words: [] };
+  const line = { id: 'https://x/anno/1', canvas: c, target: `${c}#xywh=1,2,3,4`, text: 'the post', words: [] };
+  const plain = { id: 'https://x/page1.txt', canvas: c, target: c, text: 'whole page', words: [] };
+  assert.equal(lib.hasPageText([]), false);
+  assert.equal(lib.hasPageText([label, meta]), false);
+  assert.equal(lib.hasPageText([label, line]), true);
+  assert.equal(lib.hasPageText([meta, plain]), true);
+});
+
 test('canvasOrder and the search/tiles options', () => {
   assert.deepEqual([...lib.canvasOrder({ items: [{ id: 'a' }, { id: 'b' }, { id: 'a' }] })], [['a', 0], ['b', 1]]);
   const p = (s) => new URLSearchParams(s);

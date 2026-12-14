@@ -95,11 +95,14 @@
     try {
       let registration;
       try {
-        registration = await navigator.serviceWorker.register(swUrl.href, { scope });
+        // updateViaCache 'none': update checks fetch sw.js and everything it imports (sw-lib.js,
+        // the WASM glue, a site's shim's sw.js) past the HTTP cache, so a new release never runs
+        // with a stale piece of the last one.
+        registration = await navigator.serviceWorker.register(swUrl.href, { scope, updateViaCache: 'none' });
       } catch (e) {
         if (ds.scope || scope === dirScope) throw e;
         // Scope not allowed by the server: fall back to the worker's directory.
-        registration = await navigator.serviceWorker.register(swUrl.href, { scope: dirScope });
+        registration = await navigator.serviceWorker.register(swUrl.href, { scope: dirScope, updateViaCache: 'none' });
       }
       if (!navigator.serviceWorker.controller) {
         // First visit: wait for the worker to claim this page (or give up quietly).

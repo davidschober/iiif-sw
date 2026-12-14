@@ -264,6 +264,16 @@
     return order;
   }
 
+  /**
+   * Whether search entries include text of the book itself, not only the label, summary and
+   * metadata the manifest describes it with (crates/iiif-search gives those ids ending in
+   * /label, /summary or /metadata/N, targeting the whole canvas, with no word boxes).
+   */
+  function hasPageText(entries) {
+    const descriptive = (e) => e.target === e.canvas && !(e.words && e.words.length) && /\/(label|summary|metadata\/\d+)$/.test(e.id);
+    return asList(entries).some((e) => !descriptive(e));
+  }
+
   /** A positive number option from the worker URL, then the config, then the default. */
   function number(params, opts, name, fallback) {
     const v = Number(params.get(name));
@@ -274,7 +284,7 @@
   const lib = {
     STATUS, parseIiifUrl, normalizeTemplate, withTemplate, templateFor, sourceFromTemplate,
     discoverSource, sizeMismatch, upgradedInfo, readOutcome, flag, choice, number,
-    routeKey, searchRoutes, searchRequest, canvasOrder,
+    routeKey, searchRoutes, searchRequest, canvasOrder, hasPageText,
   };
   if (typeof module === 'object' && module.exports) module.exports = lib;
   else root.IIIFWasmLib = lib;
