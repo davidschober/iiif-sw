@@ -24,7 +24,7 @@ jobs:
       - name: Check the tag matches the crate versions
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          for c in crates/iiif-core crates/iiif-wasm; do
+          for c in crates/iiif-core crates/iiif-search crates/iiif-wasm; do
             grep -q "^version = \"$VERSION\"$" "$c/Cargo.toml" || { echo "$c/Cargo.toml is not version $VERSION" >&2; exit 1; }
           done
       - name: Test

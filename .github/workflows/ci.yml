@@ -20,14 +20,18 @@ jobs:
         run: cargo test --workspace
       - name: Test without JPEG 2000
         run: cargo test -p iiif-wasm --no-default-features
-      - name: JavaScript
+      - name: Build and package
+        run: ./scripts/package-client.sh 0.0.0-ci
+      - name: JavaScript (after the build, so the search bundle smoke test runs)
         run: |
           node --check web/sw.js && node --check web/sw-lib.js && node --check web/register.js
           node --test 'web/test/*.test.js'
-      - name: Build and package
-        run: ./scripts/package-client.sh 0.0.0-ci
-      - name: WASM size budget (3 MB)
+      - name: WASM size budgets (renderer 3 MB, search 1 MB)
         run: |
-          SIZE=$(stat -c %s web/pkg/iiif_wasm_bg.wasm)
-          echo "iiif_wasm_bg.wasm: $SIZE bytes"
-          [ "$SIZE" -le 3145728 ] || { echo "WASM bundle is over the 3 MB budget" >&2; exit 1; }
+          budget() {
+            SIZE=$(stat -c %s "web/pkg/$1")
+            echo "$1: $SIZE bytes"
+            [ "$SIZE" -le "$2" ] || { echo "$1 is over its $2-byte budget" >&2; exit 1; }
+          }
+          budget iiif_wasm_bg.wasm 3145728
+          budget iiif_search_bg.wasm 1048576

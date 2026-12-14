@@ -8,7 +8,9 @@
 # Output: dist/iiif-sw-<version>.tar.gz and a matching .sha256.
 # The tarball contains a single top-level directory, iiif-wasm/ (the directory
 # name sites install it under, so it is kept for compatibility):
-#   sw.js  sw-lib.js  register.js  pkg/iiif_wasm.js  pkg/iiif_wasm_bg.wasm  VERSION
+#   sw.js  sw-lib.js  register.js  VERSION
+#   pkg/iiif_wasm.js  pkg/iiif_wasm_bg.wasm       image renderer
+#   pkg/iiif_search.js  pkg/iiif_search_bg.wasm   content search
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,7 +23,7 @@ STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/iiif-wasm/pkg" dist
 cp web/sw.js web/sw-lib.js web/register.js "$STAGE/iiif-wasm/"
-cp web/pkg/iiif_wasm.js web/pkg/iiif_wasm_bg.wasm "$STAGE/iiif-wasm/pkg/"
+cp web/pkg/iiif_wasm.js web/pkg/iiif_wasm_bg.wasm web/pkg/iiif_search.js web/pkg/iiif_search_bg.wasm "$STAGE/iiif-wasm/pkg/"
 echo "$VERSION" > "$STAGE/iiif-wasm/VERSION"
 # Stamp the version into the worker so IIIFWasm.stats() reports it.
 grep -q "^const CLIENT_VERSION = 'dev';$" "$STAGE/iiif-wasm/sw.js" || { echo "sw.js: CLIENT_VERSION placeholder not found" >&2; exit 1; }
