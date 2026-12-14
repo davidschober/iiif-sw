@@ -5,9 +5,14 @@ Client-side IIIF Image API rendering in a Service Worker. Add one script tag to 
 rendered **in the browser** by a Rust → WebAssembly build of the IIIF image pipeline, reading
 byte ranges straight from the source file.
 
+The same worker can also answer **IIIF Content Search** (1.0 and 2.0) for each manifest a page
+shows, from the manifest's own text (annotations, ALTO, hOCR, WebVTT), indexed in the browser the
+first time someone searches it. No search server needed ([details](#content-search)).
+
 **Demos:** https://davidschober.github.io/iiif-sw/ (plain [`<img>` tags](https://davidschober.github.io/iiif-sw/examples/img.html), Mirador, Clover, Universal Viewer, a
 [Canopy site](https://davidschober.github.io/canopy-nara/), a page with no IIIF server at all, and a
-[JPEG 2000 bytes-per-request check](https://davidschober.github.io/iiif-sw/examples/jp2.html)).
+[JPEG 2000 bytes-per-request check](https://davidschober.github.io/iiif-sw/examples/jp2.html), and
+[content search](https://davidschober.github.io/iiif-sw/examples/search.html) in Mirador, UV and Clover).
 
 ## In short
 
@@ -104,6 +109,8 @@ importScripts(self.IIIF_WASM_BASE + 'sw.js');
 | `data-sw="/iiif-sw.js"` | same-origin worker (shim) URL when the script comes from another origin |
 | `data-no-discover` | don't look for a source image service in `info.json` |
 | `data-reload` | reload once on a first visit, so the worker controls the page |
+| `data-search="all\|client\|off"` | content search: answer every advertised search service (default), only client-side ones, or none ([below](#content-search)) |
+| `data-tiles="off"` | no tile rendering (search only; the image WASM isn't downloaded) |
 | `data-max-pixels`, `data-scope`, `data-debug`, `data-badge` | pixel budget, worker scope, logging, live status panel |
 
 Templates are sent to the worker at runtime (and persisted), so pages with different templates
@@ -142,11 +149,39 @@ A **static** template (`data-static`) declares that nothing serves IIIF behind t
 worker also synthesises `info.json`, with nothing to fall back to. The source host needs `Range`
 support and CORS.
 
+## Content search
+
+The worker answers [IIIF Content Search](https://iiif.io/api/search/2.0/) 1.0 and 2.0, and
+autocomplete, per manifest ([docs/search-service.md](docs/search-service.md)). It sees the manifests
+a page fetches, and the first time one is searched it fetches the manifest's text, indexes it in a
+small separate WASM bundle (~210 KB gzipped), and caches it. Later searches take a few
+milliseconds.
+
+- **No search server:** advertise a service with the iiif-sw search profile. Only the worker
+  answers it:
+  ```json
+  "service": [{
+    "id": "https://example.org/iiif/book1/search",
+    "type": "SearchService2",
+    "profile": "https://github.com/davidschober/iiif-sw/blob/main/docs/search-service.md"
+  }]
+  ```
+- **Existing search server** (e.g. glamscribe.com): nothing to change. By default the worker
+  answers its `SearchService1`/`SearchService2` from the manifest's text too, falling back to the
+  server on any failure. `data-search="client"` keeps your server answering; `data-search="off"`
+  turns search off entirely.
+
+For each canvas, the text comes from the first of: annotations with a `TextualBody` (inline or
+referenced, any motivation), ALTO, hOCR, a plain-text `rendering`. WebVTT captions and
+labels/metadata are always added. Queries ignore case and accents, match word starts
+(`corresp` finds "correspondence") and `"quoted phrases"`, and need every term on the canvas.
+Hits use ALTO/hOCR word boxes when there are any.
+
 ## Releases
 
 Sites pin a released tarball instead of building Rust. Tag `vX.Y.Z` and
 `.github/workflows/release.yml` publishes `iiif-sw-X.Y.Z.tar.gz` (unpacking to `iiif-wasm/` with
-`sw.js`, `sw-lib.js`, `register.js`, `pkg/`, `VERSION`) and its SHA-256 as a GitHub Release. Releases up to
+`sw.js`, `sw-lib.js`, `register.js`, `pkg/` with both WASM bundles, `VERSION`) and its SHA-256 as a GitHub Release. Releases up to
 0.2.0 were made from rust-iiif and stay there. See [docs/client-releases.md](docs/client-releases.md).
 
 ## Building
@@ -155,16 +190,18 @@ Sites pin a released tarball instead of building Rust. Tag `vX.Y.Z` and
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130   # must match crates/iiif-wasm/Cargo.toml
 cargo test --workspace
-./scripts/build-wasm.sh                            # -> web/pkg/
+./scripts/build-wasm.sh                            # -> web/pkg/ (renderer + search bundles)
 ./scripts/package-client.sh 0.2.1-dev              # -> dist/iiif-sw-0.2.1-dev.tar.gz
 
 cd web && python3 -m http.server 8765              # demo site at http://localhost:8765/
 ```
 
-A native harness runs the same renderer without a browser, including a simulated Range mode:
+Native harnesses run the same code without a browser: the renderer (including a simulated
+Range mode), and search over a local manifest:
 
 ```bash
 cargo run -p iiif-wasm --example render --release -- sample.tif 0,0,1024,1024/512,/0/default.jpg out.jpg --ranged
+cargo run -p iiif-search --example search -- manifest.json '"by the post"'
 ```
 
 ## Layout
@@ -172,11 +209,13 @@ cargo run -p iiif-wasm --example render --release -- sample.tif 0,0,1024,1024/51
 - `crates/iiif-core`: IIIF Image API 3 URL parsing, region/size planning, `info.json` types. Shared
   with servers (rust-iiif depends on it by git tag) so client and server output agree.
 - `crates/iiif-wasm`: the renderer (`image`, `tiff`, `hayro-jpeg2000`, `wasm-bindgen`).
+- `crates/iiif-search`: content search: text extraction (manifests, annotations, ALTO, hOCR, WebVTT),
+  matching and Search 1.0/2.0 responses. Pure Rust; its `wasm` feature builds the search bundle.
 - `web/sw.js`, `web/register.js`: the Service Worker and the page-side loader. `web/sw-lib.js` holds
-  the worker's pure helpers (URL parsing, templates, discovery), tested by `node --test 'web/test/*.test.js'`.
-- `web/index.html`, `web/examples/`: the demo site (overview, plain `<img>` tags, Mirador, Clover, UV, no-server), published to
+  the worker's pure helpers (URL parsing, templates, discovery, search routing), tested by `node --test 'web/test/*.test.js'`.
+- `web/index.html`, `web/examples/`: the demo site (overview, plain `<img>` tags, Mirador, Clover, UV, no-server, content search), published to
   GitHub Pages by `.github/workflows/pages.yml`. The viewers load the absolutezero-nara collection.
-- `docs/`: the source image service spec, the release runbook, the npm plan, ranged JPEG 2000.
+- `docs/`: the source image service and search service specs, the release runbook, the npm plan, ranged JPEG 2000.
 
 ## License
 
