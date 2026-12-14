@@ -1,7 +1,7 @@
 # Browser client: releases and the sites that use it
 
-The browser client (`web/sw.js` with its helpers `web/sw-lib.js`, `web/register.js`, and the WASM bundle built
-from `crates/iiif-wasm`) is released from this repo,
+The browser client (`web/sw.js` with its helpers `web/sw-lib.js`, `web/register.js`, and the two WASM bundles
+built from `crates/iiif-wasm` (tiles) and `crates/iiif-search` (content search)) is released from this repo,
 [davidschober/iiif-sw](https://github.com/davidschober/iiif-sw). Other sites pin a release
 and download it at build time, so they never need a Rust toolchain.
 
@@ -25,9 +25,18 @@ own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
 
-Current release: **v0.2.3**, sha256
-`16d3f08ad220f5c336c8e25488fa285570fc04c1ad2df3d73ec3f87c2213a4f4`.
-Rolling back from it means pinning 0.2.2
+Current release: **v0.3.0**, sha256
+`f3c8df2c64e3585af0b69d5167fd45aa231c1830cc88c9d0f10437ff7fe10c4b`, url
+`https://github.com/davidschober/iiif-sw/releases/download/v0.3.0/iiif-sw-0.3.0.tar.gz`.
+
+**0.4.0** adds client-side content search ([search-service.md](search-service.md)). It's on by
+default (`data-search="all"`): pages' `fetch()`/XHR requests pass through the worker, and
+advertised search services are answered in the browser. Rolling back to 0.3.0 needs no data
+change, unless a manifest advertises a client-only search service (the iiif-sw search profile):
+0.3.0 leaves those alone, so their search stops working. Sites can keep 0.4.0 and set
+`data-search="off"` to get 0.3.0's behaviour.
+
+Rolling back past 0.2.3 means pinning 0.2.2
 (`c3764c54454ec385a256e5749b7e3cb29dcbab1c0bb4600f23f6bf4c740693f5`, url
 `https://github.com/davidschober/iiif-sw/releases/download/v0.2.2/iiif-sw-0.2.2.tar.gz`)
 **together with** the data: 0.2.2 doesn't know the new profile URI that publishers emit
@@ -51,7 +60,7 @@ the client under; it is kept for compatibility.
 
 ## Shipping a new version
 
-1. Bump `version` in `crates/iiif-core/Cargo.toml` and `crates/iiif-wasm/Cargo.toml`
+1. Bump `version` in `crates/iiif-core/Cargo.toml`, `crates/iiif-search/Cargo.toml` and `crates/iiif-wasm/Cargo.toml`
    and merge to `main` (the release workflow refuses a tag that doesn't match).
 2. Tag and push. `.github/workflows/release.yml` tests, builds and publishes
    `iiif-sw-X.Y.Z.tar.gz` plus its `.sha256` as a GitHub Release:
@@ -119,8 +128,9 @@ In the browser console on any page that loads the client:
 
 ```js
 await IIIFWasm.stats()
-// stats.wasm: tiles rendered in the browser; stats.server: passed through
+// stats.wasm: tiles rendered in the browser; stats.server: passed through; stats.search: searches answered
 // services: how each image service resolved (template / service / server)
+// search: the mode, the search services the worker knows, and the indexes in memory
 // recentFallbacks: the last few requests that went to the server, with reasons
 ```
 

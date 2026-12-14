@@ -7,7 +7,11 @@
   <link rel="stylesheet" href="common.css">
   <script src="../register.js" data-badge></script>
   <script src="demo.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/mirador@4.3.0/dist/mirador.min.js"></script>
+  <style>
+    #viewer { display: block; }
+    #viewer.uv { width: 100%; }
+    clover-viewer { display: block; --clover-body-height: calc(100vh - 220px); }
+  </style>
 </head>
 <body>
   <div id="toolbar" class="toolbar">
@@ -16,29 +20,59 @@
       <option value="https://glamscribe.com/iiif/items/36025a541fdce226/manifest.json">GlamScribe item (has its own search server: answered here instead)</option>
       <option value="fixtures/glamscribe-client-search.json">Same item, client-side search only (no server)</option>
     </select>
+    <label for="v">Viewer</label>
+    <select id="v">
+      <option value="mirador">Mirador</option>
+      <option value="uv">Universal Viewer</option>
+      <option value="clover">Clover</option>
+    </select>
     <a id="json" href="#">JSON</a>
     <span class="muted" id="mode"></span>
   </div>
-  <div id="mirador" class="viewer-host"></div>
+  <div id="viewer" class="viewer-host"></div>
   <script>
+    // Each viewer, loaded on demand: [script URL, start(manifestId, host)].
+    const VIEWERS = {
+      mirador: ['https://cdn.jsdelivr.net/npm/mirador@4.3.0/dist/mirador.min.js', (manifestId) =>
+        Mirador.viewer({
+          id: 'viewer',
+          windows: [{ manifestId, defaultSideBarPanel: 'search', sideBarOpen: true }],
+          window: { allowClose: false },
+          workspaceControlPanel: { enabled: false },
+        })],
+      uv: ['https://cdn.jsdelivr.net/npm/universalviewer@4.4.4/dist/umd/UV.js', (manifestId, host) => {
+        host.className = 'uv viewer-host';
+        UV.init('viewer', { manifest: manifestId, embedded: true });
+      }],
+      clover: ['https://cdn.jsdelivr.net/npm/@nulib/clover@4.14.2/dist/web-components/index.umd.js', (manifestId, host) => {
+        host.className = '';
+        const el = document.createElement('clover-viewer');
+        el.setAttribute('iiif-content', manifestId);
+        host.append(el);
+      }],
+    };
+    const load = (src) => new Promise((resolve, reject) => {
+      const s = Object.assign(document.createElement('script'), { src, onload: resolve, onerror: reject });
+      document.head.append(s);
+    });
+
     (async () => {
       Demo.header();
-      const select = document.getElementById('m');
-      const wanted = new URLSearchParams(location.search).get('manifest');
-      if (wanted) select.value = wanted;
-      const manifestId = new URL(select.value, location.href).href;
+      const params = new URLSearchParams(location.search);
+      const m = document.getElementById('m');
+      const v = document.getElementById('v');
+      if (params.get('manifest')) m.value = params.get('manifest');
+      if (VIEWERS[params.get('viewer')]) v.value = params.get('viewer');
+      m.onchange = v.onchange = () => (location.search = new URLSearchParams({ manifest: m.value, viewer: v.value }).toString());
+      const manifestId = new URL(m.value, location.href).href;
       document.getElementById('json').href = manifestId;
-      select.onchange = () => (location.search = new URLSearchParams({ manifest: select.value }).toString());
       const r = await IIIFWasm.ready;
       document.getElementById('mode').textContent = r.active
-        ? 'Search runs in your browser: open the search panel (magnifier) in the sidebar.'
+        ? 'Search runs in your browser: use the viewer’s search box.'
         : `Service Worker inactive (${r.reason}): search goes to the server, if there is one.`;
-      Mirador.viewer({
-        id: 'mirador',
-        windows: [{ manifestId, defaultSideBarPanel: 'search', sideBarOpen: true }],
-        window: { allowClose: false },
-        workspaceControlPanel: { enabled: false },
-      });
+      const [src, start] = VIEWERS[v.value];
+      await load(src);
+      start(manifestId, document.getElementById('viewer'));
     })();
   </script>
 </body>
