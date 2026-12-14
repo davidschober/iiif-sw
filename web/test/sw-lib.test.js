@@ -96,3 +96,80 @@ test('flag and number options', () => {
   assert.equal(lib.number(p(''), { maxPixels: 7 }, 'maxPixels', 9), 7);
   assert.equal(lib.number(p('maxPixels=nope'), {}, 'maxPixels', 9), 9);
 });
+
+const SEARCH_PROFILE = 'https://github.com/davidschober/iiif-sw/blob/main/docs/search-service.md';
+const glamscribe = {
+  id: 'https://glamscribe.com/iiif/items/x/manifest.json',
+  type: 'Manifest',
+  service: [
+    {
+      id: 'https://glamscribe.com/iiif/items/x/search/2',
+      type: 'SearchService2',
+      service: [{ id: 'https://glamscribe.com/iiif/items/x/autocomplete/2', type: 'AutoCompleteService2' }],
+    },
+    {
+      id: 'https://glamscribe.com/iiif/items/x/search/1',
+      profile: 'http://iiif.io/api/search/1/search',
+      type: 'SearchService1',
+      service: { '@id': 'https://glamscribe.com/iiif/items/x/autocomplete/1', profile: 'http://iiif.io/api/search/1/autocomplete' },
+    },
+    { id: 'https://glamscribe.com/other', type: 'SomethingElse' },
+  ],
+};
+const clientOnly = {
+  id: 'https://site.org/m.json',
+  type: 'Manifest',
+  service: [{ id: 'https://site.org/m/search', type: 'SearchService2', profile: SEARCH_PROFILE }],
+};
+
+test('searchRoutes: all mode answers every advertised search service and its autocomplete', () => {
+  const routes = lib.searchRoutes(glamscribe, 'https://glamscribe.com/iiif/items/x/manifest.json', 'all', SEARCH_PROFILE);
+  assert.deepEqual(
+    routes.map((r) => [r.key, r.kind, r.version, r.client]),
+    [
+      ['https://glamscribe.com/iiif/items/x/search/2', 'search', 2, false],
+      ['https://glamscribe.com/iiif/items/x/autocomplete/2', 'autocomplete', 2, false],
+      ['https://glamscribe.com/iiif/items/x/search/1', 'search', 1, false],
+      ['https://glamscribe.com/iiif/items/x/autocomplete/1', 'autocomplete', 1, false],
+    ],
+  );
+  assert.equal(routes[1].searchId, 'https://glamscribe.com/iiif/items/x/search/2', 'autocomplete knows its search service');
+  assert.equal(routes[0].manifest, 'https://glamscribe.com/iiif/items/x/manifest.json');
+});
+
+test('searchRoutes: client mode leaves servers alone; off and non-manifests give nothing', () => {
+  assert.deepEqual(lib.searchRoutes(glamscribe, 'm', 'client', SEARCH_PROFILE), []);
+  const routes = lib.searchRoutes(clientOnly, 'https://site.org/m.json', 'client', SEARCH_PROFILE);
+  assert.deepEqual(routes.map((r) => [r.key, r.client]), [['https://site.org/m/search', true]]);
+  assert.equal(lib.searchRoutes(clientOnly, 'm', 'all', SEARCH_PROFILE)[0].client, true);
+  assert.deepEqual(lib.searchRoutes(glamscribe, 'm', 'off', SEARCH_PROFILE), []);
+  assert.deepEqual(lib.searchRoutes({ type: 'Collection', service: glamscribe.service }, 'm', 'all', SEARCH_PROFILE), []);
+  assert.deepEqual(lib.searchRoutes(null, 'm', 'all', SEARCH_PROFILE), []);
+  assert.deepEqual(lib.searchRoutes({ type: 'Manifest', service: [{ type: 'SearchService2' }] }, 'm', 'all', SEARCH_PROFILE), [], 'no id');
+});
+
+test('searchRequest reads q, page, min and unsupported parameters', () => {
+  const r = lib.searchRequest(new URL('https://x.org/search/2?q=the%20post&page=2&motivation=painting&user=&min=3'));
+  assert.deepEqual(r, {
+    q: 'the post',
+    page: 2,
+    min: 3,
+    ignored: ['motivation'],
+    url: 'https://x.org/search/2?q=the+post&motivation=painting&user=&min=3',
+  });
+  const d = lib.searchRequest(new URL('https://x.org/search/2'));
+  assert.deepEqual([d.q, d.page, d.min, d.ignored], ['', 0, 1, []]);
+  assert.equal(lib.searchRequest(new URL('https://x.org/s?q=a&page=-4')).page, 0);
+  assert.equal(lib.routeKey('https://x.org/search/2?q=a#f'), 'https://x.org/search/2');
+  assert.equal(lib.routeKey('not a url'), null);
+});
+
+test('canvasOrder and the search/tiles options', () => {
+  assert.deepEqual([...lib.canvasOrder({ items: [{ id: 'a' }, { id: 'b' }, { id: 'a' }] })], [['a', 0], ['b', 1]]);
+  const p = (s) => new URLSearchParams(s);
+  assert.equal(lib.choice(p(''), {}, 'search', ['all', 'client', 'off'], 'all'), 'all');
+  assert.equal(lib.choice(p('search=client'), { search: 'off' }, 'search', ['all', 'client', 'off'], 'all'), 'client');
+  assert.equal(lib.choice(p('search=bogus'), { search: 'off' }, 'search', ['all', 'client', 'off'], 'all'), 'off');
+  assert.equal(lib.flag(p('tiles=off'), {}, 'tiles'), false);
+  assert.equal(lib.flag(p(''), { tiles: false }, 'tiles'), false);
+});

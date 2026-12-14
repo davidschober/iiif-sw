@@ -14,6 +14,7 @@
     ['https://davidschober.github.io/canopy-nara/', 'Canopy ↗'],
     ['examples/static.html', 'No IIIF server'],
     ['examples/jp2.html', 'JPEG 2000'],
+    ['examples/search.html', 'Content search'],
   ];
 
   function header() {

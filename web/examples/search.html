@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Content search · iiif-sw</title>
+  <link rel="stylesheet" href="common.css">
+  <script src="../register.js" data-badge></script>
+  <script src="demo.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mirador@4.3.0/dist/mirador.min.js"></script>
+</head>
+<body>
+  <div id="toolbar" class="toolbar">
+    <label for="m">Manifest</label>
+    <select id="m">
+      <option value="https://glamscribe.com/iiif/items/36025a541fdce226/manifest.json">GlamScribe item (has its own search server: answered here instead)</option>
+      <option value="fixtures/glamscribe-client-search.json">Same item, client-side search only (no server)</option>
+    </select>
+    <a id="json" href="#">JSON</a>
+    <span class="muted" id="mode"></span>
+  </div>
+  <div id="mirador" class="viewer-host"></div>
+  <script>
+    (async () => {
+      Demo.header();
+      const select = document.getElementById('m');
+      const wanted = new URLSearchParams(location.search).get('manifest');
+      if (wanted) select.value = wanted;
+      const manifestId = new URL(select.value, location.href).href;
+      document.getElementById('json').href = manifestId;
+      select.onchange = () => (location.search = new URLSearchParams({ manifest: select.value }).toString());
+      const r = await IIIFWasm.ready;
+      document.getElementById('mode').textContent = r.active
+        ? 'Search runs in your browser: open the search panel (magnifier) in the sidebar.'
+        : `Service Worker inactive (${r.reason}): search goes to the server, if there is one.`;
+      Mirador.viewer({
+        id: 'mirador',
+        windows: [{ manifestId, defaultSideBarPanel: 'search', sideBarOpen: true }],
+        window: { allowClose: false },
+        workspaceControlPanel: { enabled: false },
+      });
+    })();
+  </script>
+</body>
+</html>

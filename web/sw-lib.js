@@ -1,6 +1,6 @@
 /*
  * Pure helpers for sw.js: IIIF URL parsing, source templates, source discovery,
- * info.json upgrading and reading a WASM Outcome. Nothing here touches Service
+ * info.json upgrading, reading a WASM Outcome, and content search routing. Nothing here touches Service
  * Worker or WASM state, so the tests in web/test can load it in Node.
  *
  * Loaded by sw.js with importScripts (as self.IIIFWasmLib); in Node, require() it.
@@ -166,10 +166,102 @@
     }
   }
 
-  /** A boolean option that defaults to on: `name=0` in the worker URL or `false` in the config turns it off. */
+  /** A boolean option that defaults to on: `name=0` (or `off`, `false`) in the worker URL or `false` in the config turns it off. */
   function flag(params, opts, name) {
     const v = params.get(name);
-    return v ? v !== '0' : opts[name] !== false;
+    return v ? !['0', 'off', 'false'].includes(v) : opts[name] !== false;
+  }
+
+  /** One of `allowed` from the worker URL, then the config, then `fallback`. */
+  function choice(params, opts, name, allowed, fallback) {
+    for (const v of [params.get(name), opts[name]]) if (allowed.includes(v)) return v;
+    return fallback;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Content search (docs/search-service.md)
+  // ---------------------------------------------------------------------------
+
+  const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+  const idOf = (o) => o && (o.id || o['@id']);
+  const profilesOf = (o) => asList(o && o.profile);
+  const typeOf = (o) => o && (o.type || o['@type']);
+
+  /** The URL a search request is matched on: origin + path, no query. */
+  function routeKey(u) {
+    try {
+      const url = new URL(u);
+      return url.origin + url.pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Search API version of a search service (1 or 2), or 0 if it isn't one. */
+  function searchVersion(s) {
+    const type = typeOf(s);
+    if (type === 'SearchService2') return 2;
+    if (type === 'SearchService1') return 1;
+    return profilesOf(s).some((p) => /^https?:\/\/iiif\.io\/api\/search\/[01]\/search$/.test(p)) ? 1 : 0;
+  }
+
+  /** Version of an autocomplete service (1 or 2), or 0. */
+  function autocompleteVersion(s) {
+    const type = typeOf(s);
+    if (type === 'AutoCompleteService2') return 2;
+    if (type === 'AutoCompleteService1') return 1;
+    return profilesOf(s).some((p) => /^https?:\/\/iiif\.io\/api\/search\/[01]\/autocomplete$/.test(p)) ? 1 : 0;
+  }
+
+  /**
+   * The search and autocomplete endpoints a Presentation 3 manifest advertises
+   * that this worker answers, in `mode` ('all' | 'client' | 'off'):
+   *   [{ key, manifest, version, kind: 'search' | 'autocomplete', searchId, client }]
+   * `client` services carry this worker's search profile and have no server
+   * behind them; other search services are answered (offloaded) only in 'all' mode.
+   */
+  function searchRoutes(manifest, manifestUrl, mode, profile) {
+    if (mode === 'off' || !manifest || typeOf(manifest) !== 'Manifest') return [];
+    const routes = [];
+    for (const s of asList(manifest.service)) {
+      const version = searchVersion(s);
+      const key = routeKey(idOf(s));
+      if (!version || !key) continue;
+      const client = profilesOf(s).includes(profile);
+      if (!client && mode !== 'all') continue;
+      const searchId = idOf(s);
+      routes.push({ key, manifest: manifestUrl, version, kind: 'search', searchId, client });
+      for (const a of asList(s.service)) {
+        const aVersion = autocompleteVersion(a);
+        const aKey = routeKey(idOf(a));
+        if (aVersion && aKey) routes.push({ key: aKey, manifest: manifestUrl, version: aVersion, kind: 'autocomplete', searchId, client });
+      }
+    }
+    return routes;
+  }
+
+  /** Search request parameters this engine doesn't support: reported as `ignored`. */
+  const UNSUPPORTED_PARAMS = ['motivation', 'date', 'user', 'uri'];
+
+  /** `{ q, page, min, ignored, url }` from a search or autocomplete request URL (`url` without `page`). */
+  function searchRequest(url) {
+    const p = url.searchParams;
+    const self = new URL(url.href);
+    self.searchParams.delete('page');
+    return {
+      q: p.get('q') || '',
+      page: Math.max(0, Math.floor(Number(p.get('page')) || 0)),
+      min: Math.max(1, Math.floor(Number(p.get('min')) || 1)),
+      ignored: UNSUPPORTED_PARAMS.filter((k) => p.get(k)),
+      url: self.href,
+    };
+  }
+
+  /** Canvas ids of a manifest in order: hits are sorted by canvas, whatever order their text arrived in. */
+  function canvasOrder(manifest) {
+    const order = new Map();
+    for (const c of asList(manifest && manifest.items)) if (idOf(c) && !order.has(idOf(c))) order.set(idOf(c), order.size);
+    return order;
   }
 
   /** A positive number option from the worker URL, then the config, then the default. */
@@ -181,7 +273,8 @@
 
   const lib = {
     STATUS, parseIiifUrl, normalizeTemplate, withTemplate, templateFor, sourceFromTemplate,
-    discoverSource, sizeMismatch, upgradedInfo, readOutcome, flag, number,
+    discoverSource, sizeMismatch, upgradedInfo, readOutcome, flag, choice, number,
+    routeKey, searchRoutes, searchRequest, canvasOrder,
   };
   if (typeof module === 'object' && module.exports) module.exports = lib;
   else root.IIIFWasmLib = lib;

@@ -42,17 +42,30 @@
  *   runtime: postMessage({ type: 'configure', templates: [...] }) from register.js
  *            (persisted, so it survives worker restarts)
  *
+ * Content search: the worker also answers IIIF Content Search 1.0/2.0 (and
+ * autocomplete) for a manifest, from text it indexes in the browser the first
+ * time that manifest is searched (crates/iiif-search, docs/search-service.md).
+ * It learns a manifest's search services by passing the page's fetch/XHR
+ * requests through and reading the JSON responses that are Manifests.
+ *     search=all     (default) services with this worker's search profile, and any
+ *                    other search service (answered here, the server on failure)
+ *     search=client  only services with this worker's search profile
+ *     search=off     no search: requests other than tiles are never touched
+ *     tiles=0        no tile rendering (the image WASM bundle is not loaded)
+ *
  * When loaded through a shim on another origin, set `self.IIIF_WASM_BASE` to the
- * directory containing this file so the WASM bundle can be found.
+ * directory containing this file so the WASM bundles can be found.
  */
 
-/* global wasm_bindgen, IIIFWasmLib */
+/* global wasm_bindgen, iiif_search, IIIFWasmLib */
 'use strict';
 
 const BASE = self.IIIF_WASM_BASE || new URL('.', self.location.href).href;
-importScripts(new URL('sw-lib.js', BASE).href, new URL('pkg/iiif_wasm.js', BASE).href);
-const { STATUS, parseIiifUrl, withTemplate, templateFor, sourceFromTemplate, discoverSource, sizeMismatch, upgradedInfo, readOutcome, flag, number } =
-  IIIFWasmLib;
+importScripts(new URL('sw-lib.js', BASE).href);
+const {
+  STATUS, parseIiifUrl, withTemplate, templateFor, sourceFromTemplate, discoverSource, sizeMismatch, upgradedInfo,
+  readOutcome, flag, choice, number, routeKey, searchRoutes, searchRequest, canvasOrder,
+} = IIIFWasmLib;
 
 // Release version, stamped by scripts/package-client.sh (reported by IIIFWasm.stats()).
 const CLIENT_VERSION = 'dev';
@@ -63,11 +76,16 @@ const SOURCE_PROFILES = [
   'https://github.com/davidschober/rust-iiif/blob/main/docs/source-service.md',
 ];
 
+// Profile URI of a search service answered only by this worker (docs/search-service.md).
+const SEARCH_PROFILE = 'https://github.com/davidschober/iiif-sw/blob/main/docs/search-service.md';
+
 const VERSION = 'v1';
 const TILE_CACHE = `iiif-wasm-tiles-${VERSION}`;
 const SOURCE_CACHE = `iiif-wasm-sources-${VERSION}`;
 const META_CACHE = `iiif-wasm-meta-${VERSION}`;
+const SEARCH_CACHE = `iiif-wasm-search-${VERSION}`; // extracted text per manifest
 const SETTINGS_KEY = new URL('__iiif-wasm/settings', self.registration.scope).href;
+const ROUTES_KEY = new URL('__iiif-wasm/search-routes', self.registration.scope).href;
 
 // Bytes read first from every source: enough to identify it and, usually, to
 // parse a JPEG 2000 main header. Kept small: the JP2 tile-parts of a thumbnail
@@ -80,6 +98,11 @@ const MAX_RECENT_FALLBACKS = 20; // kept for IIIFWasm.stats()
 const TRIM_EVERY = 100; // tile cache puts between size checks
 const UPGRADED_TILE_SIZE = 512; // tile grid declared in an upgraded info.json
 const TILE_MAX_AGE = 86400; // seconds, for rendered tiles
+const MAX_SEARCH_ROUTES = 1000; // search/autocomplete URLs remembered, across manifests
+const MAX_SEARCHERS = 4; // manifests' search indexes kept in memory (LRU)
+const MAX_SEARCH_DOCS = 3000; // documents fetched to index one manifest
+const SEARCH_FETCHES = 6; // documents fetched at once while indexing
+const MAX_PEEK_BYTES = 50 * 1024 * 1024; // larger JSON responses aren't read looking for manifests
 
 const params = new URL(self.location.href).searchParams;
 const OPTS = self.IIIF_WASM_CONFIG || {};
@@ -92,6 +115,8 @@ const CONFIG = {
   // Rewrite a level 0 / untiled info.json that advertises a source so viewers
   // deep-zoom through this worker (the published file stays as it is).
   upgradeInfo: flag(params, OPTS, 'upgradeInfo'),
+  tiles: flag(params, OPTS, 'tiles'),
+  search: choice(params, OPTS, 'search', ['all', 'client', 'off'], 'all'),
   debug: params.get('debug') === '1' || !!OPTS.debug,
 };
 
@@ -108,17 +133,25 @@ const log = (...a) => CONFIG.debug && console.log('[iiif-wasm]', ...a);
 // WASM bootstrap
 // ---------------------------------------------------------------------------
 
+// Each bundle's glue is imported only if its feature is on (importScripts only
+// works while the worker script first runs). The search WASM itself is fetched
+// on the first search, not here.
+if (CONFIG.tiles) importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
+if (CONFIG.search !== 'off') importScripts(new URL('pkg/iiif_search.js', BASE).href);
+
 let wasm = null; // the wasm_bindgen namespace once initialised
-let wasmBroken = false;
-const wasmReady = wasm_bindgen({ module_or_path: new URL('pkg/iiif_wasm_bg.wasm', BASE).href })
-  .then(() => {
-    wasm = wasm_bindgen;
-    log('wasm ready');
-  })
-  .catch((e) => {
-    wasmBroken = true;
-    console.warn('[iiif-wasm] failed to initialise WebAssembly; passing requests through', e);
-  });
+let wasmBroken = !CONFIG.tiles;
+const wasmReady = !CONFIG.tiles
+  ? Promise.resolve()
+  : wasm_bindgen({ module_or_path: new URL('pkg/iiif_wasm_bg.wasm', BASE).href })
+      .then(() => {
+        wasm = wasm_bindgen;
+        log('wasm ready');
+      })
+      .catch((e) => {
+        wasmBroken = true;
+        console.warn('[iiif-wasm] failed to initialise WebAssembly; passing requests through', e);
+      });
 const wasmUsable = () => !!wasm && !wasmBroken;
 
 // ---------------------------------------------------------------------------
@@ -184,7 +217,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
-      const keep = new Set([TILE_CACHE, SOURCE_CACHE, META_CACHE]);
+      const keep = new Set([TILE_CACHE, SOURCE_CACHE, META_CACHE, SEARCH_CACHE]);
       for (const name of await caches.keys()) {
         if (name.startsWith('iiif-wasm-') && !keep.has(name)) await caches.delete(name);
       }
@@ -218,6 +251,7 @@ async function statsMessage() {
     sources: [...sources.keys()],
     sourceModes: Object.fromEntries(sourceModes),
     services,
+    search: await searchStats(),
     recentFallbacks,
   };
 }
@@ -246,8 +280,9 @@ async function configure(msg) {
 
 async function clear() {
   resetState();
-  await Promise.all([caches.delete(TILE_CACHE), caches.delete(SOURCE_CACHE), caches.delete(META_CACHE)]);
-  await saveSettings(); // META_CACHE also held settings
+  dropSearchers();
+  await Promise.all([TILE_CACHE, SOURCE_CACHE, META_CACHE, SEARCH_CACHE].map((c) => caches.delete(c)));
+  await Promise.all([saveSettings(), saveSearchRoutes()]); // META_CACHE also held these
   for (const k of Object.keys(stats)) stats[k] = 0;
   return { cleared: true };
 }
@@ -261,10 +296,13 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.searchParams.get('iiif-wasm') === 'off') return; // explicit bypass
-  const m = parseIiifUrl(url);
-  if (!m || noSource.has(m.base)) return;
-  if (!templateFor(CONFIG.templates, m.base) && !CONFIG.discover) return;
-  event.respondWith(m.info ? handleInfo(req, m) : handleImage(req, url, m));
+  const m = CONFIG.tiles && parseIiifUrl(url);
+  if (m && !noSource.has(m.base) && (templateFor(CONFIG.templates, m.base) || CONFIG.discover)) {
+    event.respondWith(m.info ? handleInfo(req, m) : handleImage(req, url, m));
+  } else if (CONFIG.search !== 'off' && req.destination === '') {
+    // fetch()/XHR only (not images, scripts or pages): a search request, or a response to peek at for manifests.
+    event.respondWith(handleData(event, req, url));
+  }
 });
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-IIIF-Renderer' };
@@ -699,4 +737,230 @@ async function trimTileCache() {
   const keys = await cache.keys(); // insertion order
   const excess = keys.length - CONFIG.tileCacheEntries;
   for (let i = 0; i < excess; i++) await cache.delete(keys[i]);
+}
+
+// ---------------------------------------------------------------------------
+// Content search (IIIF Content Search 1.0 and 2.0, docs/search-service.md)
+//
+// A search service URL maps to its manifest (learned from manifests the page
+// fetched). The first search of a manifest fetches its text (the manifest, then
+// any AnnotationPages, ALTO, hOCR, WebVTT or plain text it links to), indexes it
+// in iiif_search and caches the extracted text; later searches are answered
+// from memory.
+// ---------------------------------------------------------------------------
+
+const routes = new Map(); // search/autocomplete URL (no query) -> route, see IIIFWasmLib.searchRoutes
+const searchers = new Map(); // manifest URL -> Promise<{ searcher, entries, ms, docs }>, in LRU order
+let lastPeek = Promise.resolve(); // the newest manifest peek, so a search right after its manifest sees the routes
+
+const routesReady =
+  CONFIG.search === 'off'
+    ? Promise.resolve()
+    : caches
+        .open(META_CACHE)
+        .then((c) => c.match(ROUTES_KEY))
+        .then((r) => (r ? r.json() : []))
+        .then((list) => list.forEach((r) => routes.set(r.key, r)))
+        .catch(() => {});
+
+const saveSearchRoutes = async () =>
+  (await caches.open(META_CACHE)).put(ROUTES_KEY, new Response(JSON.stringify([...routes.values()])));
+
+/** A fetch()/XHR request: answer it if it is a known search URL, else pass it on and peek at the response. */
+async function handleData(event, req, url) {
+  await routesReady;
+  // Routes are remembered across worker versions: a server-backed one only counts in 'all' mode.
+  const lookup = () => {
+    const r = routes.get(routeKey(req.url));
+    return r && (r.client || CONFIG.search === 'all') ? r : null;
+  };
+  let route = lookup();
+  if (!route) {
+    await lastPeek;
+    route = lookup();
+  }
+  if (route) return handleSearch(req, url, route);
+  const res = await fetch(req);
+  if (mightBeManifest(res)) {
+    // Clone only what will be read to the end: an unread clone keeps the fetch "in flight",
+    // which holds up the activation of a new worker version.
+    const peek = peekManifest(res.clone());
+    lastPeek = peek;
+    event.waitUntil(peek);
+  }
+  return res;
+}
+
+/** A readable JSON response small enough to read looking for a manifest. */
+const mightBeManifest = (res) =>
+  res.ok &&
+  res.type !== 'opaque' &&
+  /json/i.test(res.headers.get('content-type') || '') &&
+  !(Number(res.headers.get('content-length')) > MAX_PEEK_BYTES);
+
+/** If `res` (JSON) is a Presentation 3 manifest, remember the search services it advertises. */
+async function peekManifest(res) {
+  try {
+    const found = searchRoutes(await res.json(), res.url, CONFIG.search, SEARCH_PROFILE);
+    if (!found.length) return;
+    for (const r of found) {
+      routes.delete(r.key); // refresh its position
+      routes.set(r.key, r);
+    }
+    while (routes.size > MAX_SEARCH_ROUTES) routes.delete(routes.keys().next().value);
+    log('search services for', res.url, found.map((r) => `${r.kind} v${r.version}${r.client ? ' (client)' : ''}`));
+    await saveSearchRoutes();
+  } catch {
+    // Not JSON, or not a manifest: nothing to remember.
+  }
+}
+
+async function handleSearch(req, url, route) {
+  await settingsReady;
+  // A service with a server behind it goes there when client-side work is off or fails;
+  // one with this worker's profile has nothing else to answer it.
+  const server = !route.client;
+  if (server && !enabled) return fetch(req);
+  const t0 = performance.now();
+  try {
+    const { searcher } = await getSearcher(route.manifest);
+    const r = searchRequest(url);
+    const body =
+      route.kind === 'search'
+        ? searcher.search(route.version, r.q, r.url, r.page, r.ignored)
+        : searcher.autocomplete(route.version, r.q, r.url, route.searchId, r.min, r.ignored);
+    report('search', url.href, { ms: Math.round(performance.now() - t0) });
+    return json(body, 'wasm-search');
+  } catch (e) {
+    const reason = `search: ${e.message || e}`;
+    if (server) return passthrough(req, url.href, reason);
+    report('errors', url.href, { reason });
+    return text(502, `Client-side search failed: ${reason}`);
+  }
+}
+
+let searchWasmInit = null;
+/** The iiif_search namespace, initialised on first use (the WASM is fetched then). */
+function searchWasm() {
+  searchWasmInit ||= iiif_search({ module_or_path: new URL('pkg/iiif_search_bg.wasm', BASE).href })
+    .then(() => iiif_search)
+    .catch((e) => {
+      searchWasmInit = null; // try again next time
+      throw e;
+    });
+  return searchWasmInit;
+}
+
+function getSearcher(manifestUrl) {
+  let p = searchers.get(manifestUrl);
+  if (p) {
+    searchers.delete(manifestUrl); // refresh LRU position
+  } else {
+    p = buildSearcher(manifestUrl);
+    p.catch(() => searchers.get(manifestUrl) === p && searchers.delete(manifestUrl));
+  }
+  searchers.set(manifestUrl, p);
+  while (searchers.size > MAX_SEARCHERS) {
+    const [oldKey, oldP] = searchers.entries().next().value;
+    searchers.delete(oldKey);
+    oldP.then((s) => s.searcher.free()).catch(() => {});
+  }
+  return p;
+}
+
+function dropSearchers() {
+  for (const p of searchers.values()) p.then((s) => s.searcher.free()).catch(() => {});
+  searchers.clear();
+}
+
+/**
+ * The search index for a manifest: from the Cache API when the manifest is
+ * unchanged (same SHA-256), else built by fetching and extracting its text.
+ * Offline, the last cached index is used.
+ */
+async function buildSearcher(manifestUrl) {
+  const lib = await searchWasm();
+  const t0 = performance.now();
+  const cache = await caches.open(SEARCH_CACHE);
+  const key = `${manifestUrl}${manifestUrl.includes('?') ? '&' : '?'}iiif-wasm-search`;
+  const fromCache = async (hit, why) => {
+    const body = await hit.text();
+    const searcher = new lib.Searcher(body);
+    log('search index for', manifestUrl, `from cache (${why}):`, searcher.size, 'entries');
+    return { searcher, entries: searcher.size, ms: Math.round(performance.now() - t0), docs: 0, cached: true };
+  };
+  let text;
+  try {
+    const res = await fetch(manifestUrl);
+    if (!res.ok) throw new Error(`manifest ${res.status}`);
+    text = await res.text();
+  } catch (e) {
+    const hit = await cache.match(key);
+    if (hit) return fromCache(hit, 'offline');
+    throw e;
+  }
+  const digest = await sha256(text);
+  const hit = await cache.match(key);
+  if (hit && hit.headers.get('X-Manifest-SHA256') === digest) return fromCache(hit, 'unchanged');
+
+  const { entries, docs } = await collectEntries(lib, text, manifestUrl);
+  const body = JSON.stringify(entries);
+  cache.put(key, new Response(body, { headers: { 'X-Manifest-SHA256': digest } })).catch(() => {});
+  const searcher = new lib.Searcher(body);
+  const ms = Math.round(performance.now() - t0);
+  log('search index for', manifestUrl, `built in ${ms}ms:`, entries.length, 'entries from', docs, 'documents');
+  return { searcher, entries: entries.length, ms, docs, cached: false };
+}
+
+/**
+ * Extract the manifest's own text, then fetch what it links to: for each canvas,
+ * its documents in order until one yields text (see crates/iiif-search). Entries
+ * are returned in canvas order whatever order the fetches finish in.
+ */
+async function collectEntries(lib, manifestText, manifestUrl) {
+  const first = JSON.parse(lib.extract('manifest', manifestText, manifestUrl, ''));
+  const entries = first.entries;
+  const queue = first.fetches.slice();
+  let docs = 0;
+  const work = async () => {
+    while (queue.length && docs < MAX_SEARCH_DOCS) {
+      const fetchSpec = queue.shift();
+      for (const doc of fetchSpec.docs) {
+        docs++;
+        try {
+          const res = await fetch(doc.url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const out = JSON.parse(lib.extract(doc.kind, await res.text(), doc.url, JSON.stringify(fetchSpec)));
+          queue.push(...out.fetches);
+          for (const e of out.entries) entries.push(e);
+          if (out.entries.length) break; // first document with text wins
+        } catch (e) {
+          log('search: skipped', doc.url, e.message || e);
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: SEARCH_FETCHES }, work));
+  if (queue.length) log('search: stopped after', MAX_SEARCH_DOCS, 'documents for', manifestUrl);
+  const order = canvasOrder(JSON.parse(manifestText));
+  const rank = (e) => (order.has(e.canvas) ? order.get(e.canvas) : order.size);
+  entries.sort((a, b) => rank(a) - rank(b)); // stable: document order within a canvas
+  return { entries, docs };
+}
+
+async function sha256(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** For IIIFWasm.stats(): the search mode, known services and indexes in memory. */
+async function searchStats() {
+  const indexes = {};
+  for (const [manifest, p] of searchers) {
+    const s = await p.catch((e) => ({ error: String(e) }));
+    indexes[manifest] = s.error ? s.error : `${s.entries} entries, ${s.cached ? 'from cache' : `${s.docs} documents`}, ${s.ms}ms`;
+  }
+  const services = {};
+  for (const r of routes.values()) services[r.key] = `${r.kind} v${r.version}${r.client ? ' (client only)' : ''} for ${r.manifest}`;
+  return { mode: CONFIG.search, services, indexes };
 }
