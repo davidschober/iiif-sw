@@ -101,7 +101,7 @@ const TILE_MAX_AGE = 86400; // seconds, for rendered tiles
 const MAX_SEARCH_ROUTES = 1000; // search/autocomplete URLs remembered, across manifests
 const MAX_SEARCHERS = 4; // manifests' search indexes kept in memory (LRU)
 const MAX_SEARCH_DOCS = 3000; // documents fetched to index one manifest
-const SEARCH_FETCHES = 6; // documents fetched at once while indexing
+const SEARCH_FETCHES = 16; // documents fetched at once while indexing (16: ~2.5x faster than 6 on a 600-page book)
 const MAX_PEEK_BYTES = 50 * 1024 * 1024; // larger JSON responses aren't read looking for manifests
 
 const params = new URL(self.location.href).searchParams;
