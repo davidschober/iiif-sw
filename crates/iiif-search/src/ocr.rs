@@ -123,6 +123,12 @@ pub fn alto(body: &str, fetch: &Fetch) -> Result<Vec<Entry>, String> {
                         l.push_word(&content, alto_box(&e));
                     }
                 }
+                // A word broken at the line end: keep its mark, so the index joins the halves.
+                "HYP" => {
+                    if let Some(l) = line.as_mut() {
+                        l.text.push_str(&attr(&e, "CONTENT").unwrap_or_else(|| "-".into()));
+                    }
+                }
                 _ => {}
             },
             Event::End(e) if e.local_name().as_ref() == "TextLine" => lines.extend(line.take()),

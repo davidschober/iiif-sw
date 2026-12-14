@@ -297,3 +297,57 @@ fn empty_and_odd_queries() {
 fn entry(text: &str) -> Entry {
     Entry { id: "e".into(), canvas: "c".into(), target: "c".into(), text: text.into(), words: vec![] }
 }
+
+fn line(id: &str, canvas: &str, xywh: &str, text: &str) -> Entry {
+    let target = format!("{canvas}#xywh={xywh}");
+    Entry { id: id.into(), canvas: canvas.into(), target, text: text.into(), words: vec![] }
+}
+
+#[test]
+fn words_broken_inside_an_entry_are_joined() {
+    let index = Index::new(vec![entry("the ele-\nphants came; a well-\nknown, ¬ not a break")]);
+    assert_eq!(find(&index, "elephants"), vec![("elephants".into(), "c".into())]);
+    assert_eq!(find(&index, "wellknown").len(), 1);
+    assert!(find(&index, "phants").is_empty(), "the second half isn't a word of its own");
+    // A hyphen within a line is not a break: "well" and "known" stay separate words elsewhere.
+    let index = Index::new(vec![entry("a well-known man")]);
+    assert_eq!(find(&index, "known").len(), 1);
+    // An uppercase continuation is a compound or a new name, not a broken word.
+    let index = Index::new(vec![entry("Anglo-\nSaxon")]);
+    assert_eq!(find(&index, "saxon").len(), 1);
+}
+
+#[test]
+fn words_broken_across_lines_are_joined() {
+    let index = Index::new(vec![
+        line("l1", "p1", "10,100,500,40", "where the ele¬"),
+        line("l2", "p1", "12,150,480,40", "phants were seen"),
+        line("l3", "p1", "10,200,500,40", "Anglo-"),
+        line("l4", "p1", "10,250,500,40", "Saxon"),
+        line("l5", "p1", "10,300,500,40", "a hyphen at page end-"),
+        line("l6", "p2", "10,100,500,40", "of p2"),
+    ]);
+    let hits = index.search(&Query::parse("elephants"));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(index.target(&hits[0]), "p1#xywh=10,100,500,90", "covers both line pieces");
+    assert_eq!(index.context(&hits[0]), ("where the ".into(), "elephants".into(), " were seen".into()));
+    assert!(find(&index, "phants").is_empty());
+    assert_eq!(find(&index, r#""the elephants were""#).len(), 0, "phrases don't cross entries");
+    assert_eq!(find(&index, "saxon").len(), 1, "uppercase continuation isn't joined");
+    assert_eq!(find(&index, "of").len(), 1, "no join across canvases");
+    let terms = index.terms("eleph", 1, 5);
+    assert_eq!(terms, vec![("elephants".to_string(), 1)]);
+}
+
+#[test]
+fn alto_hyp_elements_join_broken_words() {
+    let alto = r#"<alto><Layout><Page WIDTH="1000" HEIGHT="1000"><PrintSpace><TextBlock>
+      <TextLine><String CONTENT="the" HPOS="10" VPOS="10" WIDTH="30" HEIGHT="10"/><SP/>
+        <String CONTENT="ele" HPOS="50" VPOS="10" WIDTH="30" HEIGHT="10"/><HYP CONTENT="¬"/></TextLine>
+      <TextLine><String CONTENT="phants" HPOS="10" VPOS="30" WIDTH="60" HEIGHT="10"/></TextLine>
+    </TextBlock></PrintSpace></Page></Layout></alto>"#;
+    let fetch = Fetch { canvas: "c".into(), width: 1000, height: 1000, docs: vec![] };
+    let index = Index::new(extract(Kind::Alto, alto, "a", &fetch).unwrap().entries);
+    assert_eq!(index.entries[0].text, "the ele¬");
+    assert_eq!(find(&index, "elephants"), vec![("elephants".into(), "c#xywh=10,10,70,30".into())]);
+}

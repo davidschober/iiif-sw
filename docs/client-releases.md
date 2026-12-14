@@ -152,6 +152,8 @@ Gotchas:
 
 ## Open follow-ups
 
+- Content search: answer the first search from a partial index while the rest of a book's text
+  documents load ([search-service.md](search-service.md#future-work))
 - Ranged JPEG 2000 streaming: [jp2-range-requests.md](jp2-range-requests.md)
 - Publishing to npm (`@absolutezero/iiif-sw`): [client-package-split.md](client-package-split.md)
 - Optional: detect source formats from file bytes instead of extensions; `rendering`
