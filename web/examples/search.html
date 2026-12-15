@@ -50,6 +50,8 @@
         host.className = '';
         const el = document.createElement('clover-viewer');
         el.setAttribute('iiif-content', manifestId);
+        // Tabs, not stacked sections: Search is in view beside About instead of under it.
+        el.setAttribute('panel-layout', 'tabs');
         host.append(el);
       }],
     };

@@ -49,8 +49,9 @@ fn glamscribe_manifest_inline_annotations() {
 #[test]
 fn prefix_case_and_accents() {
     let index = glamscribe();
-    // Unquoted terms match word starts, in metadata too.
-    assert_eq!(find(&index, "CORRESP"), vec![("correspondence".into(), CANVAS.into())]);
+    // Unquoted terms match word starts, in metadata too (a hit on the whole canvas: its full box).
+    let whole = format!("{CANVAS}#xywh=0,0,5855,8848");
+    assert_eq!(find(&index, "CORRESP"), vec![("correspondence".into(), whole)]);
     let index = Index::new(vec![entry("Le Café de Paris")]);
     assert_eq!(find(&index, "cafe").len(), 1);
     assert_eq!(find(&index, "CAFÉ").len(), 1);
@@ -161,7 +162,21 @@ fn canvases_without_annotations_fall_back_in_order() {
         ]
     );
     let text = extract(Kind::Text, "  Plain page text \n", "c1.txt", &out.fetches[0]).unwrap();
-    assert_eq!(text.entries[0].target, "c1");
+    assert_eq!(text.entries[0].target, "c1#xywh=0,0,100,200", "whole canvas: its full box");
+}
+
+#[test]
+fn every_hit_targets_a_fragment() {
+    // Universal Viewer takes the canvas id from the part of a hit's target before '#'.
+    let index = glamscribe();
+    for q in ["item", "corresp", "getty", "the"] {
+        let hits = index.search(&Query::parse(q));
+        assert!(!hits.is_empty(), "{q}");
+        assert!(hits.iter().all(|h| index.target(h).contains("#xywh=")), "{q}: label, metadata and annotations alike");
+    }
+    // A canvas of unknown size keeps its bare id: there's no box to give.
+    let m = json!({"items": [{"id": "c", "type": "Canvas", "label": {"en": ["Plate"]}}]});
+    assert_eq!(manifest(&m).entries[0].target, "c");
 }
 
 #[test]

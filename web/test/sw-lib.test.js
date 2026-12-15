@@ -167,7 +167,7 @@ test('searchRequest reads q, page, min and unsupported parameters', () => {
 test('hasPageText: label and metadata alone are not the book', () => {
   const c = 'https://x/canvas/1';
   const label = { id: 'https://x/manifest/label', canvas: c, target: c, text: 'A book', words: [] };
-  const meta = { id: `${c}/metadata/0`, canvas: c, target: c, text: 'Author', words: [] };
+  const meta = { id: `${c}/metadata/0`, canvas: c, target: `${c}#xywh=0,0,800,1200`, text: 'Author', words: [] };
   const line = { id: 'https://x/anno/1', canvas: c, target: `${c}#xywh=1,2,3,4`, text: 'the post', words: [] };
   const plain = { id: 'https://x/page1.txt', canvas: c, target: c, text: 'whole page', words: [] };
   assert.equal(lib.hasPageText([]), false);

@@ -85,14 +85,28 @@ pub struct Extracted {
 /// `Fetch { canvas: "", width: 0, height: 0, docs: vec![] }` for a manifest.
 pub fn extract(kind: Kind, body: &str, url: &str, fetch: &Fetch) -> Result<Extracted, String> {
     let json = || serde_json::from_str::<serde_json::Value>(body).map_err(|e| format!("{url}: {e}"));
-    Ok(match kind {
-        Kind::Manifest => presentation::manifest(&json()?),
+    let mut out = match kind {
+        Kind::Manifest => return Ok(presentation::manifest(&json()?)),
         Kind::Annotations => presentation::annotation_page(&json()?, url),
         Kind::Alto => entries(ocr::alto(body, fetch).map_err(|e| format!("{url}: {e}"))?),
         Kind::Hocr => entries(ocr::hocr(body, fetch).map_err(|e| format!("{url}: {e}"))?),
         Kind::Vtt => entries(vtt::cues(body, &fetch.canvas)),
         Kind::Text => entries(plain_text(body, &fetch.canvas)),
-    })
+    };
+    let size = (fetch.width, fetch.height);
+    box_whole_canvases(&mut out.entries, |canvas| (canvas == fetch.canvas).then_some(size));
+    Ok(out)
+}
+
+/// Give entries that target a whole canvas the canvas's full box, `#xywh=0,0,w,h`, where its size
+/// is known. Viewers expect a fragment on every hit: Universal Viewer reads the canvas id as the
+/// part of the target before `#`, and fails on a hit without one.
+pub(crate) fn box_whole_canvases(entries: &mut [Entry], size: impl Fn(&str) -> Option<(u32, u32)>) {
+    for e in entries.iter_mut().filter(|e| !e.target.contains('#')) {
+        if let Some((w, h)) = size(&e.target).filter(|&(w, h)| w > 0 && h > 0) {
+            e.target = format!("{}#xywh=0,0,{w},{h}", e.target);
+        }
+    }
 }
 
 fn entries(entries: Vec<Entry>) -> Extracted {

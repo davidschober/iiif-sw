@@ -267,10 +267,12 @@
   /**
    * Whether search entries include text of the book itself, not only the label, summary and
    * metadata the manifest describes it with (crates/iiif-search gives those ids ending in
-   * /label, /summary or /metadata/N, targeting the whole canvas, with no word boxes).
+   * /label, /summary or /metadata/N, targeting the whole canvas (bare, or its full #xywh box),
+   * with no word boxes).
    */
   function hasPageText(entries) {
-    const descriptive = (e) => e.target === e.canvas && !(e.words && e.words.length) && /\/(label|summary|metadata\/\d+)$/.test(e.id);
+    const whole = (e) => e.target === e.canvas || /^#xywh=0,0,\d+,\d+$/.test(e.target.slice(e.canvas.length));
+    const descriptive = (e) => whole(e) && !(e.words && e.words.length) && /\/(label|summary|metadata\/\d+)$/.test(e.id);
     return asList(entries).some((e) => !descriptive(e));
   }
 

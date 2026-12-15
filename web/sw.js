@@ -84,6 +84,7 @@ const TILE_CACHE = `iiif-wasm-tiles-${VERSION}`;
 const SOURCE_CACHE = `iiif-wasm-sources-${VERSION}`;
 const META_CACHE = `iiif-wasm-meta-${VERSION}`;
 const SEARCH_CACHE = `iiif-wasm-search-${VERSION}`; // extracted text per manifest
+const INDEX_FORMAT = 2; // bump when crates/iiif-search extracts differently: cached indexes are rebuilt
 const SETTINGS_KEY = new URL('__iiif-wasm/settings', self.registration.scope).href;
 const ROUTES_KEY = new URL('__iiif-wasm/search-routes', self.registration.scope).href;
 
@@ -139,11 +140,15 @@ const log = (...a) => CONFIG.debug && console.log('[iiif-wasm]', ...a);
 if (CONFIG.tiles) importScripts(new URL('pkg/iiif_wasm.js', BASE).href);
 if (CONFIG.search !== 'off') importScripts(new URL('pkg/iiif_search.js', BASE).href);
 
+// The WASM files are revalidated (a 304 when unchanged), never taken from the HTTP cache unchecked:
+// glue imported fresh with an old cached .wasm fails in confusing ways after an upgrade.
+const wasmFile = (name) => new Request(new URL(`pkg/${name}`, BASE).href, { cache: 'no-cache' });
+
 let wasm = null; // the wasm_bindgen namespace once initialised
 let wasmBroken = !CONFIG.tiles;
 const wasmReady = !CONFIG.tiles
   ? Promise.resolve()
-  : wasm_bindgen({ module_or_path: new URL('pkg/iiif_wasm_bg.wasm', BASE).href })
+  : wasm_bindgen({ module_or_path: wasmFile('iiif_wasm_bg.wasm') })
       .then(() => {
         wasm = wasm_bindgen;
         log('wasm ready');
@@ -844,7 +849,7 @@ async function handleSearch(req, url, route) {
 let searchWasmInit = null;
 /** The iiif_search namespace, initialised on first use (the WASM is fetched then). */
 function searchWasm() {
-  searchWasmInit ||= iiif_search({ module_or_path: new URL('pkg/iiif_search_bg.wasm', BASE).href })
+  searchWasmInit ||= iiif_search({ module_or_path: wasmFile('iiif_search_bg.wasm') })
     .then(() => iiif_search)
     .catch((e) => {
       searchWasmInit = null; // try again next time
@@ -902,7 +907,7 @@ async function buildSearcher(manifestUrl) {
     if (hit) return fromCache(hit, 'offline');
     throw e;
   }
-  const digest = await sha256(text);
+  const digest = `${await sha256(text)}/${INDEX_FORMAT}`;
   const hit = await cache.match(key);
   if (hit && hit.headers.get('X-Manifest-SHA256') === digest) return fromCache(hit, 'unchanged');
 
