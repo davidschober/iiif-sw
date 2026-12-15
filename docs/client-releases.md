@@ -39,7 +39,8 @@ change, unless a manifest advertises a client-only search service (the iiif-sw s
 0.4.0's `register.js` also registers the worker with `updateViaCache: 'none'`, so update checks
 fetch `sw.js` and the scripts it imports past the HTTP cache. Before, a new `sw.js` could start
 with the previous release's `sw-lib.js` still cached (seen while testing: search failed until the
-cache expired). The first 0.4.0 page load re-registers and fixes this for that visitor.
+cache expired). The first 0.4.0 page load re-registers and fixes this for that visitor. The worker
+also revalidates the `.wasm` files when it loads them, so new glue never runs an old cached WASM.
 
 Rolling back past 0.2.3 means pinning 0.2.2
 (`c3764c54454ec385a256e5749b7e3cb29dcbab1c0bb4600f23f6bf4c740693f5`, url

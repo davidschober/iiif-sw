@@ -8,6 +8,8 @@ use crate::{Doc, Entry, Extracted, Fetch, Kind};
 pub fn manifest(m: &Value) -> Extracted {
     let mut out = Extracted::default();
     let canvases: Vec<&Value> = list(m, "items").filter(|c| str_of(c, "type") == Some("Canvas")).collect();
+    let sizes: std::collections::HashMap<&str, (u32, u32)> =
+        canvases.iter().filter_map(|c| Some((id(c)?, (dim(c, "width"), dim(c, "height"))))).collect();
 
     // Manifest label, summary and metadata are hits on the first canvas (viewers navigate to canvases).
     if let Some(first) = canvases.first().and_then(|c| id(c)) {
@@ -59,6 +61,7 @@ pub fn manifest(m: &Value) -> Extracted {
             out.fetches.push(Fetch { canvas: String::new(), width: 0, height: 0, docs });
         }
     }
+    crate::box_whole_canvases(&mut out.entries, |canvas| sizes.get(canvas).copied());
     out
 }
 
