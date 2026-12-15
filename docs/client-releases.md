@@ -25,7 +25,10 @@ own pages, Canopy) get an upgraded `info.json` with a tile grid, and the worker
 renders the tiles from the TIFF using HTTP Range requests. Everyone else sees
 previews up to 1000 px.
 
-Current release: **v0.3.0**, sha256
+Current release: **v0.4.0**, sha256
+`38aed9c3b065dcc5055880d9fbcb58c01300426daa1034b755c492c879be70db`, url
+`https://github.com/davidschober/iiif-sw/releases/download/v0.4.0/iiif-sw-0.4.0.tar.gz`.
+All four sites above pin it. To roll back, pin **v0.3.0**: sha256
 `f3c8df2c64e3585af0b69d5167fd45aa231c1830cc88c9d0f10437ff7fe10c4b`, url
 `https://github.com/davidschober/iiif-sw/releases/download/v0.3.0/iiif-sw-0.3.0.tar.gz`.
 
