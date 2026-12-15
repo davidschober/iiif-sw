@@ -64,7 +64,7 @@ const BASE = self.IIIF_WASM_BASE || new URL('.', self.location.href).href;
 importScripts(new URL('sw-lib.js', BASE).href);
 const {
   STATUS, parseIiifUrl, withTemplate, templateFor, sourceFromTemplate, discoverSource, sizeMismatch, upgradedInfo,
-  readOutcome, flag, choice, number, routeKey, searchRoutes, searchRequest, canvasOrder,
+  readOutcome, flag, choice, number, routeKey, searchRoutes, searchRequest, canvasOrder, hasPageText,
 } = IIIFWasmLib;
 
 // Release version, stamped by scripts/package-client.sh (reported by IIIFWasm.stats()).
@@ -823,7 +823,9 @@ async function handleSearch(req, url, route) {
   if (server && !enabled) return fetch(req);
   const t0 = performance.now();
   try {
-    const { searcher } = await getSearcher(route.manifest);
+    const { searcher, pageText } = await getSearcher(route.manifest);
+    // Only a label and metadata found: the server knows text this page can't reach, so ask it.
+    if (server && !pageText) throw new Error('no page text found for this manifest');
     const r = searchRequest(url);
     const body =
       route.kind === 'search'
@@ -886,8 +888,9 @@ async function buildSearcher(manifestUrl) {
   const fromCache = async (hit, why) => {
     const body = await hit.text();
     const searcher = new lib.Searcher(body);
+    const pageText = hit.headers.get('X-Page-Text') !== '0';
     log('search index for', manifestUrl, `from cache (${why}):`, searcher.size, 'entries');
-    return { searcher, entries: searcher.size, ms: Math.round(performance.now() - t0), docs: 0, cached: true };
+    return { searcher, pageText, entries: searcher.size, ms: Math.round(performance.now() - t0), docs: 0, cached: true };
   };
   let text;
   try {
@@ -905,11 +908,13 @@ async function buildSearcher(manifestUrl) {
 
   const { entries, docs } = await collectEntries(lib, text, manifestUrl);
   const body = JSON.stringify(entries);
-  cache.put(key, new Response(body, { headers: { 'X-Manifest-SHA256': digest } })).catch(() => {});
+  const pageText = hasPageText(entries);
+  const headers = { 'X-Manifest-SHA256': digest, 'X-Page-Text': pageText ? '1' : '0' };
+  cache.put(key, new Response(body, { headers })).catch(() => {});
   const searcher = new lib.Searcher(body);
   const ms = Math.round(performance.now() - t0);
   log('search index for', manifestUrl, `built in ${ms}ms:`, entries.length, 'entries from', docs, 'documents');
-  return { searcher, entries: entries.length, ms, docs, cached: false };
+  return { searcher, pageText, entries: entries.length, ms, docs, cached: false };
 }
 
 /**
@@ -958,7 +963,7 @@ async function searchStats() {
   const indexes = {};
   for (const [manifest, p] of searchers) {
     const s = await p.catch((e) => ({ error: String(e) }));
-    indexes[manifest] = s.error ? s.error : `${s.entries} entries, ${s.cached ? 'from cache' : `${s.docs} documents`}, ${s.ms}ms`;
+    indexes[manifest] = s.error ? s.error : `${s.entries} entries, ${s.cached ? 'from cache' : `${s.docs} documents`}, ${s.ms}ms${s.pageText ? '' : ', no page text'}`;
   }
   const services = {};
   for (const r of routes.values()) services[r.key] = `${r.kind} v${r.version}${r.client ? ' (client only)' : ''} for ${r.manifest}`;
